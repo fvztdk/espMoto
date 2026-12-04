@@ -1,77 +1,158 @@
 #include "elm327_client.h"
 
 #include <NimBLEDevice.h>
+#include <algorithm>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
 
-// Common BLE ELM327 GATT Service UUIDs (Vgate iCar Pro, OBDLink CX, Veepeak, etc.)
-const NimBLEUUID ELM_SVC_FFF0("0000fff0-0000-1000-8000-00805f9b34fb");
-const NimBLEUUID ELM_CHR_FFF1("0000fff1-0000-1000-8000-00805f9b34fb"); // Notify
-const NimBLEUUID ELM_CHR_FFF2("0000fff2-0000-1000-8000-00805f9b34fb"); // Write
+// Known BLE ELM327 / UART GATT Service & Characteristic UUIDs
+const NimBLEUUID UUID_SVC_FFF0("0000fff0-0000-1000-8000-00805f9b34fb");
+const NimBLEUUID UUID_CHR_FFF1("0000fff1-0000-1000-8000-00805f9b34fb"); // RX
+const NimBLEUUID UUID_CHR_FFF2("0000fff2-0000-1000-8000-00805f9b34fb"); // TX
 
-const NimBLEUUID ELM_SVC_FFE0("0000ffe0-0000-1000-8000-00805f9b34fb");
-const NimBLEUUID ELM_CHR_FFE1("0000ffe1-0000-1000-8000-00805f9b34fb"); // Write + Notify
+const NimBLEUUID UUID_SVC_18F0("000018f0-0000-1000-8000-00805f9b34fb");
+const NimBLEUUID UUID_CHR_2AF0("00002af0-0000-1000-8000-00805f9b34fb"); // RX
+const NimBLEUUID UUID_CHR_2AF1("00002af1-0000-1000-8000-00805f9b34fb"); // TX
 
-const NimBLEUUID ELM_SVC_18F0("000018f0-0000-1000-8000-00805f9b34fb");
-const NimBLEUUID ELM_CHR_2AF0("00002af0-0000-1000-8000-00805f9b34fb"); // Notify
-const NimBLEUUID ELM_CHR_2AF1("00002af1-0000-1000-8000-00805f9b34fb"); // Write
+const NimBLEUUID UUID_SVC_FFE0("0000ffe0-0000-1000-8000-00805f9b34fb");
+const NimBLEUUID UUID_CHR_FFE1("0000ffe1-0000-1000-8000-00805f9b34fb"); // RX / fallback TX
+const NimBLEUUID UUID_CHR_FFE2("0000ffe2-0000-1000-8000-00805f9b34fb"); // TX
 
-NimBLEClient* g_elmClient = nullptr;
-NimBLERemoteCharacteristic* g_txChar = nullptr;
-NimBLERemoteCharacteristic* g_rxChar = nullptr;
-bool g_elmConnected = false;
-bool g_deviceFound = false;
-NimBLEAdvertisedDevice g_targetDevice;
+const NimBLEUUID UUID_SVC_NUS("6e400001-b5a3-f393-e0a9-e50e24dcca9e");
+const NimBLEUUID UUID_CHR_NUS_TX("6e400002-b5a3-f393-e0a9-e50e24dcca9e");
+const NimBLEUUID UUID_CHR_NUS_RX("6e400003-b5a3-f393-e0a9-e50e24dcca9e");
 
-std::string* g_rxBufPtr = nullptr;
-bool* g_respReadyPtr = nullptr;
+const NimBLEUUID UUID_SVC_ISSC("49535343-fe7d-4ae5-8fa9-9fafd205e455");
+const NimBLEUUID UUID_CHR_ISSC_RX("49535343-1e4d-4bd9-ba61-23c647249616");
+const NimBLEUUID UUID_CHR_ISSC_TX("49535343-8841-43f4-a8d4-ecbe34729bb3");
 
-void onElmNotify(NimBLERemoteCharacteristic* /*chr*/, uint8_t* data, size_t len, bool /*isNotify*/) {
-    if (!g_rxBufPtr || !g_respReadyPtr || !data || len == 0) return;
-    for (size_t i = 0; i < len; ++i) {
-        char c = static_cast<char>(data[i]);
-        if (c == '>') {
-            *g_respReadyPtr = true;
-        } else if (c != '\r' && c != '\n') {
-            g_rxBufPtr->push_back(c);
-        }
-    }
-}
+const NimBLEUUID UUID_SVC_E781("e7810a71-73ae-499d-8c15-faa9aef0c3f2");
+const NimBLEUUID UUID_CHR_E781_TRX("bef8d6c9-9c21-4c9e-b632-bd58c1009f9f");
 
-class ElmClientCallbacks : public NimBLEClientCallbacks {
-    void onDisconnect(NimBLEClient* /*pClient*/, int /*reason*/) override {
-        g_elmConnected = false;
-        g_txChar = nullptr;
-        g_rxChar = nullptr;
-    }
+const NimBLEUUID UUID_SVC_GAP(static_cast<uint16_t>(0x1800));
+const NimBLEUUID UUID_SVC_GATT(static_cast<uint16_t>(0x1801));
+const NimBLEUUID UUID_SVC_DEVINFO(static_cast<uint16_t>(0x180A));
+const NimBLEUUID UUID_SVC_BATTERY(static_cast<uint16_t>(0x180F));
+
+constexpr const char* OBD_NAME_KEYWORDS[] = {
+    "OBD", "ELM", "V-LINK", "VLINK", "IOS-V", "VGATE",
+    "VEEPEAK", "CARISTA", "UNICAR", "KONNWEI", "BAFX", "VIECAR", "STN"
 };
 
-bool isElmNameMatch(const std::string& devName, const char* filter) {
-    if (filter && filter[0] != '\0') {
-        return devName.find(filter) != std::string::npos;
+Elm327Client* g_instance = nullptr;
+NimBLEClient* g_bleClient = nullptr;
+NimBLERemoteCharacteristic* g_txChar = nullptr;
+NimBLERemoteCharacteristic* g_rxChar = nullptr;
+volatile bool g_clientConnected = false;
+
+bool isDeviceConnectable(const NimBLEAdvertisedDevice* dev) {
+    if (!dev) return false;
+#if CONFIG_BT_NIMBLE_EXT_ADV
+    return dev->isConnectable();
+#else
+    // NimBLE-Arduino 2.1.0 isConnectable() checks bitmasks on legacy event_type (where ADV_IND == 0)
+    const uint8_t advType = dev->getAdvType();
+    return advType == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND ||
+           advType == BLE_HCI_ADV_RPT_EVTYPE_DIR_IND;
+#endif
+}
+
+const char* detectKnownSvcHint(const NimBLEAdvertisedDevice* dev) {
+    if (!dev) return "NONE";
+    if (dev->isAdvertisingService(UUID_SVC_FFF0)) return "FFF0";
+    if (dev->isAdvertisingService(UUID_SVC_18F0)) return "18F0";
+    if (dev->isAdvertisingService(UUID_SVC_FFE0)) return "FFE0";
+    if (dev->isAdvertisingService(UUID_SVC_NUS))  return "NUS";
+    if (dev->isAdvertisingService(UUID_SVC_ISSC)) return "ISSC";
+    if (dev->isAdvertisingService(UUID_SVC_E781)) return "E781";
+    return "NONE";
+}
+
+bool isObdNameMatch(const std::string& rawName) {
+    if (rawName.empty()) return false;
+    std::string upper;
+    upper.reserve(rawName.size());
+    for (unsigned char c : rawName) {
+        upper.push_back(static_cast<char>(std::toupper(c)));
     }
-    return devName.find("OBD") != std::string::npos ||
-           devName.find("ELM") != std::string::npos ||
-           devName.find("V-LINK") != std::string::npos ||
-           devName.find("IOS-Vlink") != std::string::npos ||
-           devName.find("Veepeak") != std::string::npos;
+    for (const char* kw : OBD_NAME_KEYWORDS) {
+        if (upper.find(kw) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void onElmNotify(NimBLERemoteCharacteristic* /*chr*/, uint8_t* data, size_t len, bool /*isNotify*/) {
+    if (g_instance && data && len > 0) {
+        g_instance->handleRxBytes(data, len);
+    }
 }
 
 class ElmScanCallbacks : public NimBLEScanCallbacks {
-public:
-    const char* nameFilter = "";
     void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
-        if (!advertisedDevice) return;
-        bool matchUuid = advertisedDevice->isAdvertisingService(ELM_SVC_FFF0) ||
-                         advertisedDevice->isAdvertisingService(ELM_SVC_FFE0) ||
-                         advertisedDevice->isAdvertisingService(ELM_SVC_18F0);
-        bool matchName = isElmNameMatch(advertisedDevice->getName(), nameFilter);
-        if (matchUuid || matchName) {
-            g_targetDevice = *advertisedDevice;
-            g_deviceFound = true;
-            NimBLEDevice::getScan()->stop();
+        if (!g_instance || !advertisedDevice) return;
+        if (!isDeviceConnectable(advertisedDevice)) return;
+
+        char macUpper[18] = "";
+        if (!normalizeMacAddress(advertisedDevice->getAddress().toString().c_str(), macUpper, sizeof(macUpper))) {
+            return;
+        }
+        const uint8_t addrType = advertisedDevice->getAddressType() & 1U;
+
+        g_instance->handleTargetedScanResult(macUpper, addrType);
+
+        ObdScannedDevice dev;
+        std::memcpy(dev.mac, macUpper, sizeof(dev.mac));
+        dev.addrType = addrType;
+        dev.rssi = advertisedDevice->getRSSI();
+
+        const char* hint = detectKnownSvcHint(advertisedDevice);
+        std::strncpy(dev.svcHint, hint, sizeof(dev.svcHint) - 1);
+        dev.svcHint[sizeof(dev.svcHint) - 1] = '\0';
+
+        const std::string rawName = advertisedDevice->getName();
+        sanitizePipeField(rawName.c_str(), dev.name, sizeof(dev.name));
+        dev.likelyObd = (std::strcmp(hint, "NONE") != 0) || isObdNameMatch(rawName);
+
+        g_instance->handleScanDiscovered(dev);
+    }
+
+    void onScanEnd(const NimBLEScanResults& /*scanResults*/, int reason) override {
+        if (g_instance) {
+            g_instance->handleScanEnded(reason);
+        }
+    }
+};
+
+class ElmClientCallbacks : public NimBLEClientCallbacks {
+    void onDisconnect(NimBLEClient* /*pClient*/, int reason) override {
+        g_clientConnected = false;
+        if (g_instance) {
+            g_instance->handleClientDisconnect(reason);
+        }
+    }
+
+    void onPassKeyEntry(NimBLEConnInfo& connInfo) override {
+        uint32_t pin = 0;
+        if (g_instance && g_instance->getActivePasskey(pin)) {
+            NimBLEDevice::injectPassKey(connInfo, pin);
+        } else {
+            NimBLEDevice::injectPassKey(connInfo, 0);
+        }
+    }
+
+    void onConfirmPasskey(NimBLEConnInfo& connInfo, uint32_t /*pin*/) override {
+        NimBLEDevice::injectConfirmPasskey(connInfo, true);
+    }
+
+    void onAuthenticationComplete(NimBLEConnInfo& connInfo) override {
+        if (g_instance) {
+            g_instance->handleAuthComplete(connInfo.isEncrypted(), connInfo.isBonded());
         }
     }
 };
@@ -91,67 +172,1247 @@ bool isFastMetric(MetricId id) {
            id == MetricId::GEAR || id == MetricId::THROTTLE;
 }
 
+std::string trimLine(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() && (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n' || s[start] == '>')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start && (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\r' || s[end - 1] == '\n' || s[end - 1] == '>')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool equalsIgnoreCase(const std::string& a, const char* b) {
+    if (!b) return false;
+    size_t blen = std::strlen(b);
+    if (a.size() != blen) return false;
+    for (size_t i = 0; i < blen; ++i) {
+        if (std::toupper(static_cast<unsigned char>(a[i])) != std::toupper(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string extractLastCleanLine(const std::string& resp, const char* echoCmd) {
+    std::string lastGood;
+    size_t pos = 0;
+    while (pos <= resp.size()) {
+        size_t nl = resp.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? resp.substr(pos) : resp.substr(pos, nl - pos);
+        line = trimLine(line);
+        if (!line.empty() &&
+            (!echoCmd || !equalsIgnoreCase(line, echoCmd)) &&
+            !equalsIgnoreCase(line, "OK") &&
+            line != "?") {
+            lastGood = line;
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return lastGood;
+}
+
+bool charHasTx(const NimBLERemoteCharacteristic* c) {
+    return c && (c->canWrite() || c->canWriteNoResponse());
+}
+
+bool charHasRx(const NimBLERemoteCharacteristic* c) {
+    return c && (c->canNotify() || c->canIndicate());
+}
+
+void copyStatusFromBinding(ObdPairingStatus& status, const ObdAdapterBinding& binding) {
+    std::strncpy(status.mac, binding.mac, sizeof(status.mac) - 1);
+    status.mac[sizeof(status.mac) - 1] = '\0';
+    status.addrType = binding.addrType;
+    std::strncpy(status.name, binding.name, sizeof(status.name) - 1);
+    status.name[sizeof(status.name) - 1] = '\0';
+}
+
+bool bindingDiscoveryChanged(const ObdAdapterBinding& a, const ObdAdapterBinding& b) {
+    return std::strcmp(a.svcUuid, b.svcUuid) != 0 ||
+           std::strcmp(a.txUuid, b.txUuid) != 0 ||
+           std::strcmp(a.rxUuid, b.rxUuid) != 0 ||
+           a.txWriteWithResp != b.txWriteWithResp ||
+           a.rxUseIndicate != b.rxUseIndicate;
+}
+
 } // namespace
 
 void Elm327Client::begin(BikeTelemetry* telemetry, const ObdConfig* config) {
+    g_instance = this;
     _telemetry = telemetry;
     _config = config ? *config : makeDefaultObdConfig();
-    g_rxBufPtr = &_rxBuffer;
-    g_respReadyPtr = &_responseReady;
-    _state = State::SCANNING;
-    _stateTs = millis();
-    startScan();
+
+    if (!_mutex) {
+        _mutex = xSemaphoreCreateMutex();
+    }
+
+    ObdAdapterBinding loaded;
+    const bool hasBinding = loadObdBindingFromNvs(loaded);
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        _binding = loaded;
+        _status = ObdPairingStatus{};
+        if (hasBinding && _binding.paired) {
+            copyStatusFromBinding(_status, _binding);
+            _status.bonded = _binding.bondRequired ||
+                             (_binding.pin[0] != '\0') ||
+                             NimBLEDevice::isBonded(NimBLEAddress(_binding.mac, _binding.addrType));
+            _status.state = ObdLinkState::CONNECTING;
+        } else {
+            _status.state = ObdLinkState::UNPAIRED;
+        }
+        pushEventLocked(formatObdStatusEvent(_status));
+        xSemaphoreGive(_mutex);
+    }
+
+    if (_telemetry) {
+        _telemetry->obdConnected = false;
+        _telemetry->obdLinkState = hasBinding ? ObdLinkState::CONNECTING : ObdLinkState::UNPAIRED;
+    }
+
+    if (!_taskHandle) {
+        xTaskCreatePinnedToCore(taskEntry, "elm327", 6144, this, 1, &_taskHandle, 1);
+    }
 }
 
 void Elm327Client::applyConfig(const ObdConfig& config) {
-    bool protoChanged = (_config.protocol != config.protocol);
-    _config = config;
-    std::memset(_pidFailCount, 0, sizeof(_pidFailCount));
-    _activeHeader[0] = '\0';
-    _pendingHeaderSwitch = false;
-    _pollIdx = 0;
-    if (protoChanged && g_elmConnected) {
-        _initStep = 0;
-        _state = State::INIT_ELM;
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        if (_config.protocol != config.protocol) {
+            _protocolChanged = true;
+        }
+        _config = config;
+        _configResetPidFails = true;
+        xSemaphoreGive(_mutex);
     }
 }
 
 bool Elm327Client::isConnected() const {
-    return g_elmConnected;
+    if (!_mutex) return false;
+    bool ready = false;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        ready = (_status.state == ObdLinkState::READY);
+        xSemaphoreGive(_mutex);
+    }
+    return ready;
 }
 
-void Elm327Client::startScan() {
-    g_deviceFound = false;
-    g_scanCallbacks.nameFilter = _config.elmName;
+void Elm327Client::requestScan(bool includeAllDevices) {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _stopScanRequested = false;
+        _pendingCmd = includeAllDevices ? PendingCmd::SCAN_ALL : PendingCmd::SCAN_OBD;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::requestStopScan() {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _stopScanRequested = true;
+        if (_pendingCmd == PendingCmd::SCAN_OBD || _pendingCmd == PendingCmd::SCAN_ALL) {
+            _pendingCmd = PendingCmd::NONE;
+        } else if (_scanActive || _status.state == ObdLinkState::SCANNING) {
+            _pendingCmd = PendingCmd::STOP_SCAN;
+        }
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::requestPair(const ObdAdapterBinding& binding) {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _stopScanRequested = true;
+        _pendingBinding = binding;
+        _pendingCmd = PendingCmd::PAIR;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::requestUnpair() {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _stopScanRequested = true;
+        _pendingCmd = PendingCmd::UNPAIR;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::requestReconnect() {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _stopScanRequested = true;
+        _pendingCmd = PendingCmd::RECONNECT;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::requestStatusPush() {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        pushEventLocked(formatObdStatusEvent(_status));
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::getStatusSnapshot(ObdPairingStatus& out) const {
+    if (!_mutex) {
+        out = ObdPairingStatus{};
+        return;
+    }
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        out = _status;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+bool Elm327Client::popPendingEvent(std::string& outEvent) {
+    if (!_mutex) return false;
+    bool hasEvt = false;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        if (_evtCount > 0) {
+            outEvent.assign(_eventQueue[_evtHead]);
+            _evtHead = (_evtHead + 1) % EVENT_QUEUE_CAP;
+            --_evtCount;
+            hasEvt = true;
+        }
+        xSemaphoreGive(_mutex);
+    }
+    return hasEvt;
+}
+
+void Elm327Client::loop() {
+    if (!_telemetry || !_mutex) return;
+
+    ObdLinkState linkState = ObdLinkState::UNPAIRED;
+    BikeTelemetry obdSnap;
+    bool isReady = false;
+
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        linkState = _status.state;
+        isReady = (linkState == ObdLinkState::READY);
+        if (isReady) {
+            obdSnap = _obdTelemetry;
+        }
+        xSemaphoreGive(_mutex);
+    } else {
+        return;
+    }
+
+    _telemetry->obdLinkState = linkState;
+
+    if (isReady) {
+        _telemetry->simOverride = false;
+        _telemetry->obdConnected = true;
+        _telemetry->rpm = obdSnap.rpm;
+        _telemetry->speedKmh = obdSnap.speedKmh;
+        _telemetry->engineTempC = obdSnap.engineTempC;
+        _telemetry->batteryVolts = obdSnap.batteryVolts;
+        _telemetry->throttlePct = obdSnap.throttlePct;
+        _telemetry->intakeTempC = obdSnap.intakeTempC;
+        _telemetry->gear = obdSnap.gear;
+        _telemetry->oilPressureBar = obdSnap.oilPressureBar;
+        _telemetry->leanAngleDeg = obdSnap.leanAngleDeg;
+        _telemetry->clutchEngaged = obdSnap.clutchEngaged;
+        _telemetry->kickstandDown = obdSnap.kickstandDown;
+        _telemetry->absActive = obdSnap.absActive;
+        _telemetry->validMask = obdSnap.validMask;
+        _telemetry->lastUpdateMs = obdSnap.lastUpdateMs;
+        return;
+    }
+
+    const uint32_t now = millis();
+    if (_telemetry->simOverride) {
+        if (now - _telemetry->lastSimUpdateMs > 5000U) {
+            _telemetry->simOverride = false;
+            _telemetry->obdConnected = false;
+            _telemetry->validMask = 0;
+        }
+    } else {
+        _telemetry->obdConnected = false;
+        _telemetry->validMask = 0;
+    }
+}
+
+void Elm327Client::pushEventLocked(const std::string& evt) {
+    if (evt.empty()) return;
+    if (_evtCount >= EVENT_QUEUE_CAP) {
+        // Prefer dropping an older scan device event rather than losing status/lifecycle events
+        size_t dropIdx = _evtHead;
+        if (_eventQueue[_evtHead][0] != 'D') {
+            for (size_t i = 1; i < _evtCount; ++i) {
+                size_t idx = (_evtHead + i) % EVENT_QUEUE_CAP;
+                if (_eventQueue[idx][0] == 'D') {
+                    dropIdx = idx;
+                    break;
+                }
+            }
+        }
+        if (dropIdx == _evtHead) {
+            _evtHead = (_evtHead + 1) % EVENT_QUEUE_CAP;
+            --_evtCount;
+        } else {
+            // Shift preceding entries forward into dropIdx slot
+            size_t cur = dropIdx;
+            while (cur != _evtHead) {
+                size_t prev = (cur + EVENT_QUEUE_CAP - 1) % EVENT_QUEUE_CAP;
+                std::memcpy(_eventQueue[cur], _eventQueue[prev], EVENT_MAX_BYTES);
+                cur = prev;
+            }
+            _evtHead = (_evtHead + 1) % EVENT_QUEUE_CAP;
+            --_evtCount;
+        }
+    }
+
+    std::strncpy(_eventQueue[_evtTail], evt.c_str(), EVENT_MAX_BYTES - 1);
+    _eventQueue[_evtTail][EVENT_MAX_BYTES - 1] = '\0';
+    _evtTail = (_evtTail + 1) % EVENT_QUEUE_CAP;
+    ++_evtCount;
+}
+
+void Elm327Client::setStateLocked(ObdLinkState state, const char* err) {
+    _status.state = state;
+    if (err != nullptr) {
+        sanitizePipeField(err, _status.lastError, sizeof(_status.lastError));
+    }
+    pushEventLocked(formatObdStatusEvent(_status));
+}
+
+bool Elm327Client::hasInterruptCmdLocked() const {
+    return _pendingCmd != PendingCmd::NONE || _stopScanRequested;
+}
+
+bool Elm327Client::hasInterruptCmd() const {
+    if (!_mutex) return false;
+    bool res = false;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        res = (_pendingCmd != PendingCmd::NONE);
+        xSemaphoreGive(_mutex);
+    }
+    return res;
+}
+
+void Elm327Client::handleScanDiscovered(const ObdScannedDevice& dev) {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) != pdTRUE) return;
+
+    if (!_scanActive) {
+        xSemaphoreGive(_mutex);
+        return;
+    }
+
+    if (!_scanIncludeAll && !dev.likelyObd) {
+        xSemaphoreGive(_mutex);
+        return;
+    }
+
+    for (uint8_t i = 0; i < _scanDeviceCount; ++i) {
+        if (std::strcmp(_scanDevices[i].mac, dev.mac) == 0) {
+            bool improved = false;
+            if (dev.name[0] != '\0' && std::strcmp(_scanDevices[i].name, dev.name) != 0) {
+                std::strncpy(_scanDevices[i].name, dev.name, sizeof(_scanDevices[i].name) - 1);
+                _scanDevices[i].name[sizeof(_scanDevices[i].name) - 1] = '\0';
+                improved = true;
+            }
+            if (std::strcmp(dev.svcHint, "NONE") != 0 &&
+                std::strcmp(_scanDevices[i].svcHint, "NONE") == 0) {
+                std::strncpy(_scanDevices[i].svcHint, dev.svcHint, sizeof(_scanDevices[i].svcHint) - 1);
+                _scanDevices[i].svcHint[sizeof(_scanDevices[i].svcHint) - 1] = '\0';
+                improved = true;
+            }
+            if (dev.likelyObd && !_scanDevices[i].likelyObd) {
+                _scanDevices[i].likelyObd = true;
+                improved = true;
+            }
+            _scanDevices[i].rssi = dev.rssi;
+            _scanDevices[i].addrType = dev.addrType;
+            if (improved) {
+                pushEventLocked(formatObdScanDeviceEvent(_scanDevices[i]));
+            }
+            xSemaphoreGive(_mutex);
+            return;
+        }
+    }
+
+    if (_scanDeviceCount < MAX_SCAN_DEVICES) {
+        _scanDevices[_scanDeviceCount] = dev;
+        ++_scanDeviceCount;
+        pushEventLocked(formatObdScanDeviceEvent(dev));
+    }
+
+    xSemaphoreGive(_mutex);
+}
+
+void Elm327Client::handleScanEnded(int /*reason*/) {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        _scanEnded = true;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::handleTargetedScanResult(const char* macUpper, uint8_t addrType) {
+    if (!_mutex || !macUpper) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+        if (_targetedScanActive && !_targetedFound && std::strcmp(macUpper, _targetedMac) == 0) {
+            _targetedFound = true;
+            _targetedAddrType = addrType ? 1 : 0;
+        }
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::handleRxBytes(const uint8_t* data, size_t len) {
+    if (!_mutex || !data || len == 0) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        for (size_t i = 0; i < len; ++i) {
+            char c = static_cast<char>(data[i]);
+            if (c == '\0') continue;
+            if (c == '>') {
+                _responseReady = true;
+            } else {
+                if (c == '\r') {
+                    c = '\n';
+                }
+                if (_rxBuffer.size() < 512) {
+                    _rxBuffer.push_back(c);
+                }
+            }
+        }
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::handleClientDisconnect(int /*reason*/) {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+        _obdTelemetry.validMask = 0;
+        xSemaphoreGive(_mutex);
+    }
+}
+
+void Elm327Client::handleAuthComplete(bool encrypted, bool bonded) {
+    _authEncrypted = encrypted;
+    _authBonded = bonded;
+    _authCompleted = true;
+}
+
+bool Elm327Client::getActivePasskey(uint32_t& outPin) const {
+    if (!_mutex) return false;
+    bool hasPin = false;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        hasPin = _hasActivePin;
+        outPin = _activePin;
+        xSemaphoreGive(_mutex);
+    }
+    return hasPin;
+}
+
+void Elm327Client::stopScanCleanly() {
     NimBLEScan* scan = NimBLEDevice::getScan();
-    scan->setScanCallbacks(&g_scanCallbacks, false);
+    if (scan && scan->isScanning()) {
+        scan->stop();
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+}
+
+void Elm327Client::disconnectClientCleanly() {
+    g_clientConnected = false;
+    g_txChar = nullptr;
+    g_rxChar = nullptr;
+
+    if (g_bleClient) {
+        if (g_bleClient->isConnected()) {
+            g_bleClient->disconnect();
+            uint32_t waitStart = millis();
+            while (g_bleClient->isConnected() && (millis() - waitStart < 400U)) {
+                vTaskDelay(pdMS_TO_TICKS(20));
+            }
+        }
+        g_bleClient->cancelConnect();
+        g_bleClient->deleteServices();
+    }
+
+    if (_mutex && xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        _rxBuffer.clear();
+        _responseReady = false;
+        _obdTelemetry = BikeTelemetry{};
+        xSemaphoreGive(_mutex);
+    }
+    _activeHeader[0] = '\0';
+    _pendingHeaderSwitch = false;
+}
+
+void Elm327Client::taskEntry(void* arg) {
+    auto* self = static_cast<Elm327Client*>(arg);
+    self->taskLoop();
+}
+
+void Elm327Client::taskLoop() {
+    for (;;) {
+        PendingCmd cmd = PendingCmd::NONE;
+        ObdAdapterBinding pendingBinding;
+        bool paired = false;
+        bool protocolChanged = false;
+        bool resetPidFails = false;
+        ObdLinkState curState = ObdLinkState::UNPAIRED;
+
+        if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+            cmd = _pendingCmd;
+            if (cmd != PendingCmd::NONE) {
+                pendingBinding = _pendingBinding;
+                _pendingCmd = PendingCmd::NONE;
+            }
+            _stopScanRequested = false;
+            paired = _binding.paired;
+            curState = _status.state;
+            protocolChanged = _protocolChanged;
+            _protocolChanged = false;
+            resetPidFails = _configResetPidFails;
+            _configResetPidFails = false;
+            xSemaphoreGive(_mutex);
+        }
+
+        if (resetPidFails) {
+            std::memset(_pidFailCount, 0, sizeof(_pidFailCount));
+            _activeHeader[0] = '\0';
+            _pendingHeaderSwitch = false;
+            _pollIdx = 0;
+        }
+
+        if (cmd != PendingCmd::NONE) {
+            switch (cmd) {
+                case PendingCmd::SCAN_OBD:
+                    runScanSession(false);
+                    continue;
+
+                case PendingCmd::SCAN_ALL:
+                    runScanSession(true);
+                    continue;
+
+                case PendingCmd::STOP_SCAN:
+                    stopScanCleanly();
+                    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                        if (_binding.paired) {
+                            setStateLocked(ObdLinkState::CONNECTING);
+                            _nextRetryAtMs = 0;
+                        } else {
+                            setStateLocked(ObdLinkState::UNPAIRED, "");
+                        }
+                        xSemaphoreGive(_mutex);
+                    }
+                    continue;
+
+                case PendingCmd::PAIR: {
+                    stopScanCleanly();
+                    disconnectClientCleanly();
+
+                    char oldMac[18] = "";
+                    uint8_t oldAddrType = 0;
+                    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                        std::strncpy(oldMac, _binding.mac, sizeof(oldMac) - 1);
+                        oldAddrType = _binding.addrType;
+                        _binding = pendingBinding;
+                        _status = ObdPairingStatus{};
+                        copyStatusFromBinding(_status, _binding);
+                        _status.bonded = false;
+                        setStateLocked(ObdLinkState::CONNECTING, "");
+                        xSemaphoreGive(_mutex);
+                    }
+                    if (oldMac[0] != '\0' && std::strcmp(oldMac, pendingBinding.mac) != 0) {
+                        NimBLEDevice::deleteBond(NimBLEAddress(oldMac, oldAddrType));
+                    }
+                    // Clear any stale bond for the target adapter on explicit user PAIR
+                    NimBLEDevice::deleteBond(NimBLEAddress(pendingBinding.mac, pendingBinding.addrType));
+                    saveObdBindingToNvs(pendingBinding);
+
+                    _consecutiveConnectFails = 0;
+                    _backoffMs = 3000;
+                    _nextRetryAtMs = 0;
+                    continue;
+                }
+
+                case PendingCmd::UNPAIR: {
+                    stopScanCleanly();
+                    disconnectClientCleanly();
+
+                    char oldMac[18] = "";
+                    uint8_t oldAddrType = 0;
+                    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                        std::strncpy(oldMac, _binding.mac, sizeof(oldMac) - 1);
+                        oldAddrType = _binding.addrType;
+                        _binding = ObdAdapterBinding{};
+                        _status = ObdPairingStatus{};
+                        setStateLocked(ObdLinkState::UNPAIRED, "");
+                        xSemaphoreGive(_mutex);
+                    }
+                    if (oldMac[0] != '\0') {
+                        NimBLEDevice::deleteBond(NimBLEAddress(oldMac, oldAddrType));
+                    }
+                    clearObdBindingFromNvs();
+                    _consecutiveConnectFails = 0;
+                    _backoffMs = 3000;
+                    _nextRetryAtMs = 0;
+                    continue;
+                }
+
+                case PendingCmd::RECONNECT:
+                    stopScanCleanly();
+                    disconnectClientCleanly();
+                    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                        if (_binding.paired) {
+                            setStateLocked(ObdLinkState::CONNECTING, "");
+                        } else {
+                            setStateLocked(ObdLinkState::UNPAIRED, "");
+                        }
+                        xSemaphoreGive(_mutex);
+                    }
+                    _consecutiveConnectFails = 0;
+                    _backoffMs = 3000;
+                    _nextRetryAtMs = 0;
+                    continue;
+
+                case PendingCmd::NONE:
+                default:
+                    break;
+            }
+        }
+
+        if (!paired) {
+            if (curState != ObdLinkState::UNPAIRED) {
+                if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                    setStateLocked(ObdLinkState::UNPAIRED, "");
+                    xSemaphoreGive(_mutex);
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        // Handle disconnect while READY / INIT_ELM
+        if ((curState == ObdLinkState::READY || curState == ObdLinkState::INIT_ELM) &&
+            (!g_clientConnected || !g_bleClient || !g_bleClient->isConnected())) {
+            disconnectClientCleanly();
+            _nextRetryAtMs = millis() + _backoffMs;
+            _backoffMs = std::min<uint32_t>(10000U, (_backoffMs == 3000U) ? 5000U : 10000U);
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                setStateLocked(ObdLinkState::BACKOFF);
+                xSemaphoreGive(_mutex);
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+
+        // Wait during BACKOFF or ERROR hold period
+        if (curState == ObdLinkState::BACKOFF || curState == ObdLinkState::ERROR) {
+            if (static_cast<int32_t>(millis() - _nextRetryAtMs) < 0) {
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;
+            }
+        }
+
+        // Connect + bond + discover if not yet connected
+        if (!g_clientConnected || !g_bleClient || !g_bleClient->isConnected() || !g_txChar || !g_rxChar) {
+            if (runConnectAndDiscover()) {
+                runElmInit();
+            }
+            continue;
+        }
+
+        // Re-init AT if protocol changed in ObdConfig while connected
+        if (protocolChanged || curState == ObdLinkState::INIT_ELM) {
+            runElmInit();
+            continue;
+        }
+
+        if (curState == ObdLinkState::READY) {
+            runPollStep();
+            continue;
+        }
+
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+}
+
+void Elm327Client::runScanSession(bool includeAll) {
+    disconnectClientCleanly();
+    stopScanCleanly();
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        _scanDeviceCount = 0;
+        _scanIncludeAll = includeAll;
+        _scanActive = true;
+        _scanEnded = false;
+        _stopScanRequested = false;
+        setStateLocked(ObdLinkState::SCANNING, "");
+        pushEventLocked("E|SCAN_START");
+        xSemaphoreGive(_mutex);
+    }
+
+    NimBLEScan* scan = NimBLEDevice::getScan();
+    scan->setScanCallbacks(&g_scanCallbacks, true);
     scan->setActiveScan(true);
     scan->setInterval(100);
     scan->setWindow(50);
-    scan->start(5000, false);
+    scan->setMaxResults(0);
+
+    const bool started = scan->start(8000, false, true);
+    const uint32_t scanStartMs = millis();
+
+    if (started) {
+        for (;;) {
+            bool done = false;
+            if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                done = _scanEnded || hasInterruptCmdLocked();
+                xSemaphoreGive(_mutex);
+            }
+            if (done || !scan->isScanning() || (millis() - scanStartMs >= 8500U)) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(40));
+        }
+        if (scan->isScanning()) {
+            scan->stop();
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
+    }
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        _scanActive = false;
+        char doneEvt[24];
+        std::snprintf(doneEvt, sizeof(doneEvt), "E|SCAN_DONE|%u", static_cast<unsigned>(_scanDeviceCount));
+        pushEventLocked(doneEvt);
+
+        if (_pendingCmd == PendingCmd::NONE || _pendingCmd == PendingCmd::STOP_SCAN) {
+            _pendingCmd = PendingCmd::NONE;
+            _stopScanRequested = false;
+            if (_binding.paired) {
+                _nextRetryAtMs = 0;
+                setStateLocked(ObdLinkState::CONNECTING);
+            } else {
+                setStateLocked(ObdLinkState::UNPAIRED, "");
+            }
+        }
+        xSemaphoreGive(_mutex);
+    }
 }
 
-void Elm327Client::sendCommand(const char* cmd) {
-    if (!g_txChar || !cmd) return;
-    _rxBuffer.clear();
-    _responseReady = false;
+bool Elm327Client::runTargetedMacScan(const char* targetMac, uint8_t& outAddrType) {
+    if (!targetMac || targetMac[0] == '\0') return false;
+    stopScanCleanly();
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        _targetedScanActive = true;
+        _targetedFound = false;
+        std::strncpy(_targetedMac, targetMac, sizeof(_targetedMac) - 1);
+        _targetedMac[sizeof(_targetedMac) - 1] = '\0';
+        _targetedAddrType = 0;
+        _scanEnded = false;
+        xSemaphoreGive(_mutex);
+    }
+
+    NimBLEScan* scan = NimBLEDevice::getScan();
+    scan->setScanCallbacks(&g_scanCallbacks, true);
+    scan->setActiveScan(true);
+    scan->setInterval(100);
+    scan->setWindow(50);
+    scan->setMaxResults(0);
+
+    bool found = false;
+    if (scan->start(3000, false, true)) {
+        const uint32_t startMs = millis();
+        for (;;) {
+            bool done = false;
+            if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                found = _targetedFound;
+                outAddrType = _targetedAddrType;
+                done = found || _scanEnded || hasInterruptCmdLocked();
+                xSemaphoreGive(_mutex);
+            }
+            if (done || !scan->isScanning() || (millis() - startMs >= 3200U)) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
+        if (scan->isScanning()) {
+            scan->stop();
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
+    }
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        _targetedScanActive = false;
+        xSemaphoreGive(_mutex);
+    }
+    return found;
+}
+
+bool Elm327Client::runConnectAndDiscover() {
+    ObdAdapterBinding binding;
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        binding = _binding;
+        _hasActivePin = (binding.pin[0] != '\0');
+        _activePin = _hasActivePin ? static_cast<uint32_t>(std::strtoul(binding.pin, nullptr, 10)) : 0U;
+        _authCompleted = false;
+        _authEncrypted = false;
+        _authBonded = false;
+        setStateLocked(ObdLinkState::CONNECTING, "");
+        xSemaphoreGive(_mutex);
+    }
+
+    if (!binding.paired || binding.mac[0] == '\0') {
+        if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+            setStateLocked(ObdLinkState::UNPAIRED, "");
+            xSemaphoreGive(_mutex);
+        }
+        return false;
+    }
+
+    stopScanCleanly();
+    disconnectClientCleanly();
+
+    // Configure NimBLE security for outbound ELM327 connection before connecting.
+    // Note: Phone GATT server characteristics remain unencrypted (QR-token gated).
+    if (binding.pin[0] != '\0') {
+        NimBLEDevice::setSecurityAuth(true, true, true);
+        NimBLEDevice::setSecurityIOCap(BLE_HS_IO_KEYBOARD_ONLY);
+    } else {
+        NimBLEDevice::setSecurityAuth(true, false, true);
+        NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+    }
+
+    if (!g_bleClient) {
+        g_bleClient = NimBLEDevice::createClient();
+        if (!g_bleClient) {
+            _nextRetryAtMs = millis() + _backoffMs;
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                setStateLocked(ObdLinkState::ERROR, "CONNECT_FAILED");
+                xSemaphoreGive(_mutex);
+            }
+            return false;
+        }
+        g_bleClient->setClientCallbacks(&g_clientCallbacks, false);
+    }
+    g_bleClient->setConnectTimeout(5000);
+
+    NimBLEAddress peerAddr(std::string(binding.mac), binding.addrType);
+    bool connected = g_bleClient->connect(peerAddr, true, false, true);
+
+    if (!connected) {
+        if (hasInterruptCmd()) {
+            disconnectClientCleanly();
+            return false;
+        }
+
+        ++_consecutiveConnectFails;
+        if (_consecutiveConnectFails == 2) {
+            uint8_t foundType = binding.addrType;
+            if (runTargetedMacScan(binding.mac, foundType)) {
+                if (foundType != binding.addrType) {
+                    binding.addrType = foundType;
+                    saveObdBindingToNvs(binding);
+                    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                        _binding.addrType = foundType;
+                        _status.addrType = foundType;
+                        xSemaphoreGive(_mutex);
+                    }
+                }
+                if (!hasInterruptCmd()) {
+                    NimBLEAddress retryAddr(std::string(binding.mac), binding.addrType);
+                    connected = g_bleClient->connect(retryAddr, true, false, true);
+                }
+            }
+        }
+    }
+
+    if (!connected) {
+        disconnectClientCleanly();
+        const uint32_t waitMs = _backoffMs;
+        _backoffMs = (_backoffMs == 3000U) ? 5000U : 10000U;
+        _nextRetryAtMs = millis() + waitMs;
+        if (!hasInterruptCmd()) {
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                setStateLocked(ObdLinkState::BACKOFF, "CONNECT_FAILED");
+                xSemaphoreGive(_mutex);
+            }
+        }
+        return false;
+    }
+
+    g_clientConnected = true;
+    _consecutiveConnectFails = 0;
+
+    if (hasInterruptCmd()) {
+        disconnectClientCleanly();
+        return false;
+    }
+
+    const bool needSecurity = binding.bondRequired ||
+                              (binding.pin[0] != '\0') ||
+                              NimBLEDevice::isBonded(peerAddr);
+    if (needSecurity) {
+        if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+            setStateLocked(ObdLinkState::BONDING);
+            xSemaphoreGive(_mutex);
+        }
+
+        const bool secOk = g_bleClient->secureConnection(false);
+        const NimBLEConnInfo info = g_bleClient->getConnInfo();
+        if (!secOk || !info.isEncrypted()) {
+            disconnectClientCleanly();
+            _nextRetryAtMs = millis() + 15000U;
+            _backoffMs = 5000U;
+            if (!hasInterruptCmd()) {
+                if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                    _status.bonded = false;
+                    setStateLocked(ObdLinkState::ERROR, "AUTH_FAILED");
+                    xSemaphoreGive(_mutex);
+                }
+            }
+            return false;
+        }
+
+        if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+            _status.bonded = info.isBonded() || binding.bondRequired || (binding.pin[0] != '\0');
+            xSemaphoreGive(_mutex);
+        }
+    }
+
+    if (hasInterruptCmd() || !g_bleClient->isConnected()) {
+        disconnectClientCleanly();
+        return false;
+    }
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        setStateLocked(ObdLinkState::DISCOVERING);
+        xSemaphoreGive(_mutex);
+    }
+
+    NimBLERemoteService* foundSvc = nullptr;
+    NimBLERemoteCharacteristic* foundRx = nullptr;
+    NimBLERemoteCharacteristic* foundTx = nullptr;
+
+    // 1. Try cached service/characteristic UUIDs if stored in NVS
+    if (binding.svcUuid[0] != '\0' && binding.txUuid[0] != '\0' && binding.rxUuid[0] != '\0') {
+        NimBLERemoteService* svc = g_bleClient->getService(NimBLEUUID(std::string(binding.svcUuid)));
+        if (svc) {
+            NimBLERemoteCharacteristic* rx = svc->getCharacteristic(NimBLEUUID(std::string(binding.rxUuid)));
+            NimBLERemoteCharacteristic* tx = svc->getCharacteristic(NimBLEUUID(std::string(binding.txUuid)));
+            if (charHasRx(rx) && charHasTx(tx)) {
+                foundSvc = svc;
+                foundRx = rx;
+                foundTx = tx;
+            }
+        }
+    }
+
+    // 2. Fetch all services once and probe the 6 known OBD/UART profiles
+    if (!foundSvc) {
+        const auto& allSvcs = g_bleClient->getServices(true);
+        (void)allSvcs;
+
+        struct KnownProfile {
+            const NimBLEUUID* svc;
+            const NimBLEUUID* rx;
+            const NimBLEUUID* tx;
+            const NimBLEUUID* txFallback;
+        };
+        static const KnownProfile PROFILES[] = {
+            {&UUID_SVC_FFF0, &UUID_CHR_FFF1,     &UUID_CHR_FFF2,     nullptr},
+            {&UUID_SVC_18F0, &UUID_CHR_2AF0,     &UUID_CHR_2AF1,     nullptr},
+            {&UUID_SVC_FFE0, &UUID_CHR_FFE1,     &UUID_CHR_FFE2,     &UUID_CHR_FFE1},
+            {&UUID_SVC_NUS,  &UUID_CHR_NUS_RX,   &UUID_CHR_NUS_TX,   nullptr},
+            {&UUID_SVC_ISSC, &UUID_CHR_ISSC_RX,  &UUID_CHR_ISSC_TX,  nullptr},
+            {&UUID_SVC_E781, &UUID_CHR_E781_TRX, &UUID_CHR_E781_TRX, nullptr}
+        };
+
+        for (const auto& prof : PROFILES) {
+            NimBLERemoteService* svc = g_bleClient->getService(*prof.svc);
+            if (!svc) continue;
+            NimBLERemoteCharacteristic* rx = svc->getCharacteristic(*prof.rx);
+            NimBLERemoteCharacteristic* tx = svc->getCharacteristic(*prof.tx);
+            if (!charHasTx(tx) && prof.txFallback) {
+                tx = svc->getCharacteristic(*prof.txFallback);
+            }
+            if (charHasRx(rx) && charHasTx(tx)) {
+                foundSvc = svc;
+                foundRx = rx;
+                foundTx = tx;
+                break;
+            }
+        }
+
+        // 3. Fallback: scan all non-standard services for RX (notify/indicate) + TX (write/writeNR)
+        if (!foundSvc) {
+            for (NimBLERemoteService* svc : g_bleClient->getServices(false)) {
+                if (!svc) continue;
+                const NimBLEUUID& u = svc->getUUID();
+                if (u == UUID_SVC_GAP || u == UUID_SVC_GATT || u == UUID_SVC_DEVINFO || u == UUID_SVC_BATTERY) {
+                    continue;
+                }
+                const auto& chars = svc->getCharacteristics(true);
+                NimBLERemoteCharacteristic* candRx = nullptr;
+                NimBLERemoteCharacteristic* candTx = nullptr;
+                for (NimBLERemoteCharacteristic* chr : chars) {
+                    if (!candRx && charHasRx(chr)) candRx = chr;
+                    if (!candTx && charHasTx(chr)) candTx = chr;
+                    if (candRx && candTx) break;
+                }
+                if (candRx && candTx) {
+                    foundSvc = svc;
+                    foundRx = candRx;
+                    foundTx = candTx;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!foundSvc || !foundRx || !foundTx) {
+        disconnectClientCleanly();
+        _nextRetryAtMs = millis() + 10000U;
+        _backoffMs = 10000U;
+        if (!hasInterruptCmd()) {
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                setStateLocked(ObdLinkState::ERROR, "NO_UART_SERVICE");
+                xSemaphoreGive(_mutex);
+            }
+        }
+        return false;
+    }
+
+    const bool txWriteWithResp = !foundTx->canWriteNoResponse();
+    const bool rxUseIndicate = !foundRx->canNotify() && foundRx->canIndicate();
+
+    bool subOk = foundRx->subscribe(!rxUseIndicate, onElmNotify, true);
+    if (!subOk && g_bleClient->isConnected()) {
+        NimBLEConnInfo info = g_bleClient->getConnInfo();
+        if (!info.isEncrypted()) {
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                setStateLocked(ObdLinkState::BONDING);
+                xSemaphoreGive(_mutex);
+            }
+            if (!g_bleClient->secureConnection(false)) {
+                disconnectClientCleanly();
+                _nextRetryAtMs = millis() + 15000U;
+                _backoffMs = 5000U;
+                if (!hasInterruptCmd()) {
+                    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                        _status.bonded = false;
+                        setStateLocked(ObdLinkState::ERROR, "AUTH_FAILED");
+                        xSemaphoreGive(_mutex);
+                    }
+                }
+                return false;
+            }
+            info = g_bleClient->getConnInfo();
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                _status.bonded = info.isBonded();
+                xSemaphoreGive(_mutex);
+            }
+            subOk = foundRx->subscribe(!rxUseIndicate, onElmNotify, true);
+        }
+    }
+
+    if (!subOk || !g_bleClient->isConnected()) {
+        disconnectClientCleanly();
+        _nextRetryAtMs = millis() + 10000U;
+        _backoffMs = 10000U;
+        if (!hasInterruptCmd()) {
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                setStateLocked(ObdLinkState::ERROR, "SUBSCRIBE_FAILED");
+                xSemaphoreGive(_mutex);
+            }
+        }
+        return false;
+    }
+
+    ObdAdapterBinding updated = binding;
+    std::strncpy(updated.svcUuid, foundSvc->getUUID().toString().c_str(), sizeof(updated.svcUuid) - 1);
+    updated.svcUuid[sizeof(updated.svcUuid) - 1] = '\0';
+    std::strncpy(updated.txUuid, foundTx->getUUID().toString().c_str(), sizeof(updated.txUuid) - 1);
+    updated.txUuid[sizeof(updated.txUuid) - 1] = '\0';
+    std::strncpy(updated.rxUuid, foundRx->getUUID().toString().c_str(), sizeof(updated.rxUuid) - 1);
+    updated.rxUuid[sizeof(updated.rxUuid) - 1] = '\0';
+    updated.txWriteWithResp = txWriteWithResp;
+    updated.rxUseIndicate = rxUseIndicate;
+
+    if (bindingDiscoveryChanged(binding, updated)) {
+        saveObdBindingToNvs(updated);
+    }
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        _binding = updated;
+        xSemaphoreGive(_mutex);
+    }
+
+    g_rxChar = foundRx;
+    g_txChar = foundTx;
+    return true;
+}
+
+bool Elm327Client::writeRawTx(const char* cmd, bool txWithResp) {
+    if (!cmd || !g_txChar || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+        return false;
+    }
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        _rxBuffer.clear();
+        _responseReady = false;
+        xSemaphoreGive(_mutex);
+    }
     std::string full(cmd);
     full.push_back('\r');
-    g_txChar->writeValue(reinterpret_cast<const uint8_t*>(full.data()), full.size(), false);
-    _lastCmdMs = millis();
+    return g_txChar->writeValue(reinterpret_cast<const uint8_t*>(full.data()), full.size(), txWithResp);
 }
 
-int Elm327Client::nextEnabledParamIndex() {
-    if (_config.paramCount == 0) return -1;
-    for (uint8_t step = 0; step < _config.paramCount; ++step) {
-        uint8_t idx = (_pollIdx + step) % _config.paramCount;
-        const ObdParamConfig& p = _config.params[idx];
+bool Elm327Client::sendAtAndWait(const char* cmd, uint32_t timeoutMs, std::string& outResp, bool txWithResp) {
+    outResp.clear();
+    if (!writeRawTx(cmd, txWithResp)) {
+        return false;
+    }
+
+    const uint32_t startMs = millis();
+    for (;;) {
+        if (!g_clientConnected || !g_bleClient || !g_bleClient->isConnected() || hasInterruptCmd()) {
+            return false;
+        }
+        bool ready = false;
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            ready = _responseReady;
+            if (ready) {
+                outResp = _rxBuffer;
+                _responseReady = false;
+            }
+            xSemaphoreGive(_mutex);
+        }
+        if (ready) {
+            return true;
+        }
+        if (millis() - startMs >= timeoutMs) {
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+}
+
+bool Elm327Client::runElmInit() {
+    ObdConfig cfg;
+    bool txWithResp = false;
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        cfg = _config;
+        txWithResp = _binding.txWriteWithResp;
+        setStateLocked(ObdLinkState::INIT_ELM, "");
+        xSemaphoreGive(_mutex);
+    }
+
+    std::string resp;
+    bool atzOk = false;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+            return false;
+        }
+        if (sendAtAndWait("ATZ", 2500, resp, txWithResp)) {
+            atzOk = true;
+            break;
+        }
+    }
+
+    if (!atzOk) {
+        disconnectClientCleanly();
+        _nextRetryAtMs = millis() + _backoffMs;
+        _backoffMs = (_backoffMs == 3000U) ? 5000U : 10000U;
+        if (!hasInterruptCmd()) {
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                setStateLocked(ObdLinkState::ERROR, "ELM_NO_PROMPT");
+                xSemaphoreGive(_mutex);
+            }
+        }
+        return false;
+    }
+
+    const char* setupCmds[] = {"ATE0", "ATL0", "ATS0", "ATH0", "ATAT1"};
+    for (const char* cmd : setupCmds) {
+        if (!sendAtAndWait(cmd, 1200, resp, txWithResp)) {
+            if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+                return false;
+            }
+        }
+    }
+
+    char parsedVer[25] = "";
+    if (sendAtAndWait("ATI", 1200, resp, txWithResp)) {
+        std::string ver = extractLastCleanLine(resp, "ATI");
+        sanitizePipeField(ver.c_str(), parsedVer, sizeof(parsedVer));
+    }
+    if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+        return false;
+    }
+
+    char parsedVolt[10] = "";
+    if (sendAtAndWait("ATRV", 1200, resp, txWithResp)) {
+        std::string vline = extractLastCleanLine(resp, "ATRV");
+        std::string compact;
+        compact.reserve(vline.size());
+        for (char c : vline) {
+            if (c != ' ' && c != '\t') compact.push_back(c);
+        }
+        sanitizePipeField(compact.c_str(), parsedVolt, sizeof(parsedVolt));
+    }
+    if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+        return false;
+    }
+
+    char protoCmd[8];
+    std::snprintf(protoCmd, sizeof(protoCmd), "ATSP%u", static_cast<unsigned>(cfg.protocol));
+    if (!sendAtAndWait(protoCmd, 1500, resp, txWithResp)) {
+        if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+            return false;
+        }
+    }
+
+    if (!g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+        return false;
+    }
+
+    const NimBLEConnInfo info = g_bleClient->getConnInfo();
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        if (parsedVer[0] != '\0') {
+            std::strncpy(_status.elmVersion, parsedVer, sizeof(_status.elmVersion) - 1);
+            _status.elmVersion[sizeof(_status.elmVersion) - 1] = '\0';
+        }
+        if (parsedVolt[0] != '\0') {
+            std::strncpy(_status.voltage, parsedVolt, sizeof(_status.voltage) - 1);
+            _status.voltage[sizeof(_status.voltage) - 1] = '\0';
+        }
+        std::strncpy(_status.protocol, protoCmd, sizeof(_status.protocol) - 1);
+        _status.protocol[sizeof(_status.protocol) - 1] = '\0';
+        _status.bonded = info.isBonded() || _binding.bondRequired || (_binding.pin[0] != '\0');
+        setStateLocked(ObdLinkState::READY, "");
+        xSemaphoreGive(_mutex);
+    }
+
+    _backoffMs = 3000;
+    _consecutiveConnectFails = 0;
+    _activeHeader[0] = '\0';
+    _pendingHeaderSwitch = false;
+    return true;
+}
+
+int Elm327Client::nextEnabledParamIndex(const ObdConfig& cfg) {
+    if (cfg.paramCount == 0) return -1;
+    for (uint8_t step = 0; step < cfg.paramCount; ++step) {
+        uint8_t idx = (_pollIdx + step) % cfg.paramCount;
+        const ObdParamConfig& p = cfg.params[idx];
         if (!p.enabled || p.requestHex[0] == '\0') continue;
         // Back off PIDs that returned 7F / NO DATA repeatedly (poll every 20th cycle)
         if (_pidFailCount[idx] >= 3 && (_pollCycle % 20) != 0) continue;
         // Slow metrics (Temp, Voltage, Intake) polled every 5th cycle
         if (!isFastMetric(p.id) && (_pollCycle % 5) != 0) continue;
-        _pollIdx = (idx + 1) % _config.paramCount;
+        _pollIdx = (idx + 1) % cfg.paramCount;
         if (_pollIdx == 0) ++_pollCycle;
         return static_cast<int>(idx);
     }
@@ -163,244 +1424,123 @@ bool Elm327Client::parseHexResponse(const char* reqHex, const std::string& resp,
     outLen = 0;
     if (!reqHex || resp.empty()) return false;
 
-    // Strip spaces and uppercase into compact hex string
-    std::string clean;
-    clean.reserve(resp.size());
-    for (char c : resp) {
-        if (!std::isspace(static_cast<unsigned char>(c))) {
-            clean.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
-        }
-    }
-
-    if (clean.find("NODATA") != std::string::npos ||
-        clean.find("ERROR") != std::string::npos ||
-        clean.find('?') != std::string::npos) {
-        return false;
-    }
-
-    // UDS Negative Response: 7F <service> <NRC>
-    if (clean.rfind("7F", 0) == 0 && clean.size() >= 6) {
-        return false;
-    }
-
-    // Convert hex pairs to bytes
-    uint8_t rawBytes[64];
-    size_t rawCount = 0;
-    for (size_t i = 0; i + 1 < clean.size() && rawCount < sizeof(rawBytes); i += 2) {
-        int hi = hexVal(clean[i]);
-        int lo = hexVal(clean[i + 1]);
-        if (hi < 0 || lo < 0) break;
-        rawBytes[rawCount++] = static_cast<uint8_t>((hi << 4) | lo);
-    }
-
-    // Determine echo prefix length (Service + 0x40 + PID bytes)
-    size_t reqHexLen = std::strlen(reqHex);
-    size_t echoBytes = reqHexLen / 2;
-    if (rawCount <= echoBytes) return false;
-
-    // Verify positive service response byte (reqService + 0x40)
+    const size_t reqHexLen = std::strlen(reqHex);
+    const size_t echoBytes = reqHexLen / 2;
     int reqSvcHi = hexVal(reqHex[0]);
     int reqSvcLo = hexVal(reqHex[1]);
-    if (reqSvcHi >= 0 && reqSvcLo >= 0) {
-        uint8_t expectedSvc = static_cast<uint8_t>(((reqSvcHi << 4) | reqSvcLo) + 0x40);
-        if (rawBytes[0] != expectedSvc) {
-            return false;
-        }
+    uint8_t expectedSvc = 0;
+    const bool checkSvc = (reqSvcHi >= 0 && reqSvcLo >= 0);
+    if (checkSvc) {
+        expectedSvc = static_cast<uint8_t>(((reqSvcHi << 4) | reqSvcLo) + 0x40);
     }
 
-    outLen = rawCount - echoBytes;
-    std::memcpy(outData, rawBytes + echoBytes, outLen);
-    return true;
+    size_t pos = 0;
+    while (pos <= resp.size()) {
+        size_t nl = resp.find('\n', pos);
+        std::string rawLine = (nl == std::string::npos) ? resp.substr(pos) : resp.substr(pos, nl - pos);
+
+        std::string clean;
+        clean.reserve(rawLine.size());
+        for (char c : rawLine) {
+            if (!std::isspace(static_cast<unsigned char>(c)) && c != '>') {
+                clean.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+            }
+        }
+
+        if (!clean.empty()) {
+            if (clean.find("NODATA") != std::string::npos ||
+                clean.find("ERROR") != std::string::npos ||
+                clean.find('?') != std::string::npos) {
+                return false;
+            }
+            if (clean.rfind("7F", 0) == 0 && clean.size() >= 6) {
+                return false;
+            }
+
+            uint8_t rawBytes[64];
+            size_t rawCount = 0;
+            for (size_t i = 0; i + 1 < clean.size() && rawCount < sizeof(rawBytes); i += 2) {
+                int hi = hexVal(clean[i]);
+                int lo = hexVal(clean[i + 1]);
+                if (hi < 0 || lo < 0) {
+                    rawCount = 0;
+                    break;
+                }
+                rawBytes[rawCount++] = static_cast<uint8_t>((hi << 4) | lo);
+            }
+
+            if (rawCount > echoBytes && (!checkSvc || rawBytes[0] == expectedSvc)) {
+                outLen = rawCount - echoBytes;
+                std::memcpy(outData, rawBytes + echoBytes, outLen);
+                return true;
+            }
+        }
+
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+
+    return false;
 }
 
-void Elm327Client::handleResponse(const std::string& resp) {
-    if (_state == State::INIT_ELM) {
-        ++_initStep;
-        if (_initStep >= 7) {
-            _state = State::POLLING;
-        }
+void Elm327Client::runPollStep() {
+    ObdConfig cfg;
+    bool txWithResp = false;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        cfg = _config;
+        txWithResp = _binding.txWriteWithResp;
+        xSemaphoreGive(_mutex);
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(20));
         return;
     }
 
-    if (_state == State::WAIT_RESPONSE) {
-        if (_pendingHeaderSwitch) {
-            _pendingHeaderSwitch = false;
-            _state = State::POLLING;
+    const int idx = nextEnabledParamIndex(cfg);
+    if (idx < 0) {
+        vTaskDelay(pdMS_TO_TICKS(40));
+        return;
+    }
+
+    const ObdParamConfig& p = cfg.params[idx];
+    std::string resp;
+
+    if (std::strcmp(_activeHeader, p.header) != 0) {
+        std::strncpy(_activeHeader, p.header, sizeof(_activeHeader) - 1);
+        _activeHeader[sizeof(_activeHeader) - 1] = '\0';
+        char hdrCmd[16];
+        if (p.header[0] != '\0') {
+            std::snprintf(hdrCmd, sizeof(hdrCmd), "ATSH%s", p.header);
+        } else {
+            std::snprintf(hdrCmd, sizeof(hdrCmd), "ATSH7DF");
+        }
+        if (!sendAtAndWait(hdrCmd, 800, resp, txWithResp)) {
+            vTaskDelay(pdMS_TO_TICKS(20));
             return;
         }
-
-        const uint8_t lastIdx = (_pollIdx == 0) ? (_config.paramCount - 1) : (_pollIdx - 1);
-        if (lastIdx < _config.paramCount) {
-            const ObdParamConfig& p = _config.params[lastIdx];
-            uint8_t data[32];
-            size_t dataLen = 0;
-            if (parseHexResponse(p.requestHex, resp, data, dataLen)) {
-                bool ok = false;
-                float val = evalObdFormula(p, data, dataLen, &ok);
-                if (ok && _telemetry) {
-                    applyObdMetricValue(*_telemetry, p, val);
-                    _pidFailCount[lastIdx] = 0;
-                }
-            } else {
-                if (_pidFailCount[lastIdx] < 255) {
-                    ++_pidFailCount[lastIdx];
-                }
-                if (_telemetry && _pidFailCount[lastIdx] >= 3) {
-                    _telemetry->setValid(p.id, false);
-                }
-            }
-        }
-        _state = State::POLLING;
+        vTaskDelay(pdMS_TO_TICKS(15));
     }
-}
 
-void Elm327Client::loop() {
-    uint32_t now = millis();
-
-    if (_telemetry) {
-        if (g_elmConnected) {
-            _telemetry->simOverride = false;
-            _telemetry->obdConnected = true;
-        } else if (_telemetry->simOverride) {
-            if (now - _telemetry->lastSimUpdateMs > 5000U) {
-                _telemetry->simOverride = false;
-                _telemetry->obdConnected = false;
-                _telemetry->validMask = 0;
+    if (sendAtAndWait(p.requestHex, 800, resp, txWithResp)) {
+        uint8_t data[32];
+        size_t dataLen = 0;
+        if (parseHexResponse(p.requestHex, resp, data, dataLen)) {
+            bool ok = false;
+            const float val = evalObdFormula(p, data, dataLen, &ok);
+            if (ok && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                applyObdMetricValue(_obdTelemetry, p, val);
+                _pidFailCount[idx] = 0;
+                xSemaphoreGive(_mutex);
             }
         } else {
-            _telemetry->obdConnected = false;
+            if (_pidFailCount[idx] < 255) {
+                ++_pidFailCount[idx];
+            }
+            if (_pidFailCount[idx] >= 3 && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                _obdTelemetry.setValid(p.id, false);
+                xSemaphoreGive(_mutex);
+            }
         }
     }
 
-    switch (_state) {
-        case State::IDLE:
-            break;
-
-        case State::SCANNING:
-            if (g_deviceFound) {
-                _state = State::CONNECTING;
-                _stateTs = now;
-            } else if (now - _stateTs > 6000) {
-                _state = State::RECONNECT_WAIT;
-                _stateTs = now;
-            }
-            break;
-
-        case State::CONNECTING: {
-            if (!g_elmClient) {
-                g_elmClient = NimBLEDevice::createClient();
-                g_elmClient->setClientCallbacks(&g_clientCallbacks, false);
-            }
-            if (g_elmClient->connect(&g_targetDevice)) {
-                NimBLERemoteService* svc = g_elmClient->getService(ELM_SVC_FFF0);
-                if (svc) {
-                    g_rxChar = svc->getCharacteristic(ELM_CHR_FFF1);
-                    g_txChar = svc->getCharacteristic(ELM_CHR_FFF2);
-                }
-                if (!svc || !g_txChar || !g_rxChar) {
-                    svc = g_elmClient->getService(ELM_SVC_FFE0);
-                    if (svc) {
-                        g_rxChar = svc->getCharacteristic(ELM_CHR_FFE1);
-                        g_txChar = g_rxChar;
-                    }
-                }
-                if (!svc || !g_txChar || !g_rxChar) {
-                    svc = g_elmClient->getService(ELM_SVC_18F0);
-                    if (svc) {
-                        g_rxChar = svc->getCharacteristic(ELM_CHR_2AF0);
-                        g_txChar = svc->getCharacteristic(ELM_CHR_2AF1);
-                    }
-                }
-
-                if (g_txChar && g_rxChar && g_rxChar->canNotify()) {
-                    g_rxChar->subscribe(true, onElmNotify);
-                    g_elmConnected = true;
-                    _initStep = 0;
-                    _state = State::INIT_ELM;
-                    _lastCmdMs = 0;
-                    break;
-                }
-                g_elmClient->disconnect();
-            }
-            _state = State::RECONNECT_WAIT;
-            _stateTs = now;
-            break;
-        }
-
-        case State::INIT_ELM: {
-            if (!g_elmConnected) {
-                _state = State::RECONNECT_WAIT;
-                _stateTs = now;
-                break;
-            }
-            if (_responseReady) {
-                _responseReady = false;
-                handleResponse(_rxBuffer);
-            } else if (_lastCmdMs == 0 || (now - _lastCmdMs > 1200)) {
-                char protoCmd[12];
-                std::snprintf(protoCmd, sizeof(protoCmd), "ATSP%u", static_cast<unsigned>(_config.protocol));
-                const char* cmds[7] = {"ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", protoCmd};
-                if (_initStep < 7) {
-                    sendCommand(cmds[_initStep]);
-                } else {
-                    _state = State::POLLING;
-                }
-            }
-            break;
-        }
-
-        case State::POLLING: {
-            if (!g_elmConnected) {
-                _state = State::RECONNECT_WAIT;
-                _stateTs = now;
-                break;
-            }
-            if (now - _lastCmdMs < 40) break;
-
-            int idx = nextEnabledParamIndex();
-            if (idx < 0) break;
-
-            const ObdParamConfig& p = _config.params[idx];
-            if (std::strcmp(_activeHeader, p.header) != 0) {
-                std::strncpy(_activeHeader, p.header, sizeof(_activeHeader) - 1);
-                _activeHeader[sizeof(_activeHeader) - 1] = '\0';
-                _pendingHeaderSwitch = true;
-                if (p.header[0] != '\0') {
-                    char hdrCmd[16];
-                    std::snprintf(hdrCmd, sizeof(hdrCmd), "ATSH%s", p.header);
-                    sendCommand(hdrCmd);
-                } else {
-                    sendCommand("ATSH7DF");
-                }
-                _state = State::WAIT_RESPONSE;
-                break;
-            }
-
-            sendCommand(p.requestHex);
-            _state = State::WAIT_RESPONSE;
-            break;
-        }
-
-        case State::WAIT_RESPONSE:
-            if (!g_elmConnected) {
-                _state = State::RECONNECT_WAIT;
-                _stateTs = now;
-                break;
-            }
-            if (_responseReady) {
-                _responseReady = false;
-                handleResponse(_rxBuffer);
-            } else if (now - _lastCmdMs > 800) {
-                _state = State::POLLING;
-            }
-            break;
-
-        case State::RECONNECT_WAIT:
-            if (now - _stateTs > 4000) {
-                _state = State::SCANNING;
-                _stateTs = now;
-                startScan();
-            }
-            break;
-    }
+    vTaskDelay(pdMS_TO_TICKS(40));
 }

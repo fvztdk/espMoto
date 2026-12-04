@@ -22,8 +22,11 @@ bool g_phoneConnected = false;
 bool g_paired = false;
 bool g_sessionAuthenticated = false;
 bool g_justPaired = false;
+bool g_obdEvtSubscribed = false;
+uint32_t g_lastObdEvtDrainMs = 0;
 std::string g_pairToken;
 NimBLEServer* g_server = nullptr;
+NimBLECharacteristic* g_obdEvtChar = nullptr;
 NavState* g_navState = nullptr;
 BikeTelemetry* g_telemetry = nullptr;
 ObdConfig* g_obdConfig = nullptr;
@@ -185,16 +188,50 @@ void processObdConfigChunk(const std::string& chunk) {
     g_cfgRxBuffer.clear();
 }
 
+void handleObdPairCtrlCommand(const std::string& raw) {
+    if (!g_elmClient || raw.empty()) return;
+
+    std::string cmd = raw;
+    while (!cmd.empty() && (cmd.back() == '\r' || cmd.back() == '\n' || cmd.back() == '\0')) {
+        cmd.pop_back();
+    }
+    if (cmd.empty()) return;
+
+    if (cmd == "SCAN|1") {
+        g_elmClient->requestScan(false);
+    } else if (cmd == "SCAN|2") {
+        g_elmClient->requestScan(true);
+    } else if (cmd == "SCAN|0") {
+        g_elmClient->requestStopScan();
+    } else if (cmd == "UNPAIR") {
+        g_elmClient->requestUnpair();
+    } else if (cmd == "RECONNECT") {
+        g_elmClient->requestReconnect();
+    } else if (cmd == "STATUS") {
+        g_elmClient->requestStatusPush();
+    } else if (cmd.rfind("PAIR|", 0) == 0) {
+        ObdAdapterBinding binding;
+        if (parseObdPairCommand(cmd, binding)) {
+            g_elmClient->requestPair(binding);
+        }
+    }
+}
+
 class ServerCallbacks : public NimBLEServerCallbacks {
     void onConnect(NimBLEServer* /*pServer*/, NimBLEConnInfo& /*connInfo*/) override {
         g_phoneConnected = true;
         g_sessionAuthenticated = false;
+        g_obdEvtSubscribed = false;
     }
 
     void onDisconnect(NimBLEServer* /*pServer*/, NimBLEConnInfo& /*connInfo*/, int /*reason*/) override {
         g_phoneConnected = false;
         g_sessionAuthenticated = false;
+        g_obdEvtSubscribed = false;
         g_cfgRxBuffer.clear();
+        if (g_elmClient) {
+            g_elmClient->requestStopScan();
+        }
         if (g_navState) {
             g_navState->active = false;
         }
@@ -218,9 +255,31 @@ class PairCharCallbacks : public NimBLECharacteristicCallbacks {
                 savePairingToNvs(true, g_pairToken);
             }
             pCharacteristic->setValue("OK");
+            if (g_obdEvtSubscribed && g_elmClient) {
+                g_elmClient->requestStatusPush();
+            }
         } else {
             g_sessionAuthenticated = false;
             pCharacteristic->setValue("ERR");
+        }
+    }
+};
+
+class ObdPairCtrlCharCallbacks : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* pCharacteristic, NimBLEConnInfo& /*connInfo*/) override {
+        if (!g_sessionAuthenticated) return;
+        std::string val = pCharacteristic->getValue();
+        if (!val.empty()) {
+            handleObdPairCtrlCommand(val);
+        }
+    }
+};
+
+class ObdPairEvtCharCallbacks : public NimBLECharacteristicCallbacks {
+    void onSubscribe(NimBLECharacteristic* /*pCharacteristic*/, NimBLEConnInfo& /*connInfo*/, uint16_t subValue) override {
+        g_obdEvtSubscribed = (subValue != 0);
+        if (g_obdEvtSubscribed && g_sessionAuthenticated && g_elmClient) {
+            g_elmClient->requestStatusPush();
         }
     }
 };
@@ -309,6 +368,19 @@ void BleManager::begin(NavState* navState, BikeTelemetry* telemetry) {
     );
     simObdChar->setCallbacks(new SimObdCharCallbacks());
 
+    NimBLECharacteristic* obdPairCtrlChar = navService->createCharacteristic(
+        BleProtocol::OBD_PAIR_CTRL_CHAR_UUID,
+        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR
+    );
+    obdPairCtrlChar->setCallbacks(new ObdPairCtrlCharCallbacks());
+
+    NimBLECharacteristic* obdPairEvtChar = navService->createCharacteristic(
+        BleProtocol::OBD_PAIR_EVT_CHAR_UUID,
+        NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY
+    );
+    obdPairEvtChar->setCallbacks(new ObdPairEvtCharCallbacks());
+    g_obdEvtChar = obdPairEvtChar;
+
     navService->start();
 
     NimBLEAdvertising* advertising = NimBLEDevice::getAdvertising();
@@ -317,10 +389,29 @@ void BleManager::begin(NavState* navState, BikeTelemetry* telemetry) {
     advertising->start();
 
     _elmClient.begin(telemetry, &_obdConfig);
+    ObdPairingStatus initStatus;
+    _elmClient.getStatusSnapshot(initStatus);
+    g_obdEvtChar->setValue(formatObdStatusEvent(initStatus));
 }
 
 void BleManager::loop() {
     _elmClient.loop();
+
+    const uint32_t now = millis();
+    if (now - g_lastObdEvtDrainMs >= 40U) {
+        std::string evt;
+        if (_elmClient.popPendingEvent(evt)) {
+            g_lastObdEvtDrainMs = now;
+            if (g_obdEvtChar) {
+                if (evt.rfind("S|", 0) == 0) {
+                    g_obdEvtChar->setValue(evt);
+                }
+                if (g_phoneConnected && g_sessionAuthenticated && g_obdEvtSubscribed) {
+                    g_obdEvtChar->notify(reinterpret_cast<const uint8_t*>(evt.data()), evt.size());
+                }
+            }
+        }
+    }
 }
 
 bool BleManager::isPhoneConnected() const {

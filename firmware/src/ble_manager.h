@@ -3,6 +3,7 @@
 #include <string>
 #include "nav_state.h"
 #include "obd_config.h"
+#include "obd_pairing.h"
 #include "elm327_client.h"
 
 class BleManager {
