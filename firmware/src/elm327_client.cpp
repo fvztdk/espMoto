@@ -239,6 +239,116 @@ bool bindingDiscoveryChanged(const ObdAdapterBinding& a, const ObdAdapterBinding
            a.rxUseIndicate != b.rxUseIndicate;
 }
 
+void extractCompactRawReply(const std::string& resp, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+
+    std::string lastLine;
+    size_t pos = 0;
+    while (pos <= resp.size()) {
+        size_t nl = resp.find('\n', pos);
+        std::string line = (nl == std::string::npos) ? resp.substr(pos) : resp.substr(pos, nl - pos);
+        line = trimLine(line);
+        if (!line.empty() && !equalsIgnoreCase(line, "OK")) {
+            lastLine = line;
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+
+    std::string compact;
+    compact.reserve(lastLine.size());
+    for (char c : lastLine) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (!std::isspace(uc) && c != '\r' && c != '\n' && c != '>') {
+            compact.push_back(static_cast<char>(std::toupper(uc)));
+        }
+    }
+
+    if (compact.empty()) {
+        compact = "EMPTY";
+    }
+    sanitizePipeField(compact.c_str(), out, outSize);
+}
+
+void formatMetricValueForDiag(const ObdParamConfig& p, float val, char* out, size_t outSize) {
+    if (!out || outSize == 0) return;
+    switch (p.id) {
+        case MetricId::RPM: {
+            int v = (val < 0.0f) ? 0 : static_cast<int>(val + 0.5f);
+            std::snprintf(out, outSize, "%d", v);
+            break;
+        }
+        case MetricId::SPEED: {
+            int v = (val < 0.0f) ? 0 : static_cast<int>(val + 0.5f);
+            std::snprintf(out, outSize, "%d km/h", v);
+            break;
+        }
+        case MetricId::COOLANT_TEMP:
+        case MetricId::INTAKE_TEMP: {
+            int v = static_cast<int>(val >= 0.0f ? val + 0.5f : val - 0.5f);
+            std::snprintf(out, outSize, "%d\xC2\xB0" "C", v);
+            break;
+        }
+        case MetricId::VOLTAGE:
+            std::snprintf(out, outSize, "%.1fV", val);
+            break;
+        case MetricId::THROTTLE: {
+            int v = (val < 0.0f) ? 0 : (val > 100.0f ? 100 : static_cast<int>(val + 0.5f));
+            std::snprintf(out, outSize, "%d%%", v);
+            break;
+        }
+        case MetricId::GEAR:
+            if (val <= 0.0f) {
+                std::snprintf(out, outSize, "N");
+            } else {
+                std::snprintf(out, outSize, "%d", static_cast<int>(val + 0.5f));
+            }
+            break;
+        case MetricId::OIL_PRESSURE:
+            std::snprintf(out, outSize, "%.1f bar", val);
+            break;
+        case MetricId::LEAN_ANGLE: {
+            int v = static_cast<int>(val >= 0.0f ? val + 0.5f : val - 0.5f);
+            std::snprintf(out, outSize, "%d\xC2\xB0", v);
+            break;
+        }
+        case MetricId::CLUTCH_KICKSTAND:
+        case MetricId::ABS_TC: {
+            int v = static_cast<int>(val >= 0.0f ? val + 0.5f : val - 0.5f);
+            std::snprintf(out, outSize, "%d", v);
+            break;
+        }
+        default:
+            std::snprintf(out, outSize, "%.1f", val);
+            break;
+    }
+}
+
+void setPidDiag(ObdPidDiag& diag,
+                MetricId id,
+                const char* reqHex,
+                bool ok,
+                const char* valueStr,
+                uint8_t failCount,
+                const char* lastRawHex) {
+    diag.metricId = id;
+    std::strncpy(diag.reqHex, reqHex ? reqHex : "", sizeof(diag.reqHex) - 1);
+    diag.reqHex[sizeof(diag.reqHex) - 1] = '\0';
+    diag.ok = ok;
+    std::strncpy(diag.valueStr, valueStr ? valueStr : "--", sizeof(diag.valueStr) - 1);
+    diag.valueStr[sizeof(diag.valueStr) - 1] = '\0';
+    diag.failCount = failCount;
+    std::strncpy(diag.lastRawHex, lastRawHex ? lastRawHex : "", sizeof(diag.lastRawHex) - 1);
+    diag.lastRawHex[sizeof(diag.lastRawHex) - 1] = '\0';
+    diag.hasSample = true;
+}
+
+void resetPidDiagArray(ObdPidDiag* diagArray, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        diagArray[i] = ObdPidDiag{};
+    }
+}
+
 } // namespace
 
 void Elm327Client::begin(BikeTelemetry* telemetry, const ObdConfig* config) {
@@ -359,6 +469,17 @@ void Elm327Client::requestStatusPush() {
     }
 }
 
+void Elm327Client::setMonitorEnabled(bool enabled) {
+    if (!_mutex) return;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        _monitorEnabled = enabled;
+        if (enabled) {
+            _monitorPushImmediate = true;
+        }
+        xSemaphoreGive(_mutex);
+    }
+}
+
 void Elm327Client::getStatusSnapshot(ObdPairingStatus& out) const {
     if (!_mutex) {
         out = ObdPairingStatus{};
@@ -441,12 +562,12 @@ void Elm327Client::loop() {
 void Elm327Client::pushEventLocked(const std::string& evt) {
     if (evt.empty()) return;
     if (_evtCount >= EVENT_QUEUE_CAP) {
-        // Prefer dropping an older scan device event rather than losing status/lifecycle events
+        // Prefer dropping an older scan device or PID diag event rather than losing status/lifecycle events
         size_t dropIdx = _evtHead;
-        if (_eventQueue[_evtHead][0] != 'D') {
+        if (_eventQueue[_evtHead][0] != 'D' && _eventQueue[_evtHead][0] != 'P') {
             for (size_t i = 1; i < _evtCount; ++i) {
                 size_t idx = (_evtHead + i) % EVENT_QUEUE_CAP;
-                if (_eventQueue[idx][0] == 'D') {
+                if (_eventQueue[idx][0] == 'D' || _eventQueue[idx][0] == 'P') {
                     dropIdx = idx;
                     break;
                 }
@@ -641,6 +762,7 @@ void Elm327Client::disconnectClientCleanly() {
         _rxBuffer.clear();
         _responseReady = false;
         _obdTelemetry = BikeTelemetry{};
+        resetPidDiagArray(_pidDiag, MAX_OBD_PARAMS);
         xSemaphoreGive(_mutex);
     }
     _activeHeader[0] = '\0';
@@ -674,6 +796,9 @@ void Elm327Client::taskLoop() {
             _protocolChanged = false;
             resetPidFails = _configResetPidFails;
             _configResetPidFails = false;
+            if (resetPidFails) {
+                resetPidDiagArray(_pidDiag, MAX_OBD_PARAMS);
+            }
             xSemaphoreGive(_mutex);
         }
 
@@ -682,6 +807,7 @@ void Elm327Client::taskLoop() {
             _activeHeader[0] = '\0';
             _pendingHeaderSwitch = false;
             _pollIdx = 0;
+            _pollCycle = 0;
         }
 
         if (cmd != PendingCmd::NONE) {
@@ -747,6 +873,9 @@ void Elm327Client::taskLoop() {
                         oldAddrType = _binding.addrType;
                         _binding = ObdAdapterBinding{};
                         _status = ObdPairingStatus{};
+                        _monitorEnabled = false;
+                        _monitorPushImmediate = false;
+                        resetPidDiagArray(_pidDiag, MAX_OBD_PARAMS);
                         setStateLocked(ObdLinkState::UNPAIRED, "");
                         xSemaphoreGive(_mutex);
                     }
@@ -831,6 +960,21 @@ void Elm327Client::taskLoop() {
 
         if (curState == ObdLinkState::READY) {
             runPollStep();
+            if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                const uint32_t now = millis();
+                if (_monitorEnabled && (_monitorPushImmediate || (now - _lastMonitorPushMs >= 1000U))) {
+                    _monitorPushImmediate = false;
+                    _lastMonitorPushMs = now;
+                    for (uint8_t i = 0; i < _config.paramCount && i < MAX_OBD_PARAMS; ++i) {
+                        if (_config.params[i].enabled &&
+                            _pidDiag[i].hasSample &&
+                            _pidDiag[i].metricId != MetricId::NONE) {
+                            pushEventLocked(formatObdPidDiagEvent(_pidDiag[i]));
+                        }
+                    }
+                }
+                xSemaphoreGive(_mutex);
+            }
             continue;
         }
 
@@ -1426,12 +1570,20 @@ bool Elm327Client::parseHexResponse(const char* reqHex, const std::string& resp,
 
     const size_t reqHexLen = std::strlen(reqHex);
     const size_t echoBytes = reqHexLen / 2;
-    int reqSvcHi = hexVal(reqHex[0]);
-    int reqSvcLo = hexVal(reqHex[1]);
-    uint8_t expectedSvc = 0;
-    const bool checkSvc = (reqSvcHi >= 0 && reqSvcLo >= 0);
-    if (checkSvc) {
-        expectedSvc = static_cast<uint8_t>(((reqSvcHi << 4) | reqSvcLo) + 0x40);
+    if (echoBytes == 0 || echoBytes > 16) return false;
+
+    uint8_t expectedEcho[16] = {};
+    for (size_t b = 0; b < echoBytes; ++b) {
+        int hi = hexVal(reqHex[b * 2]);
+        int lo = hexVal(reqHex[b * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        uint8_t byteVal = static_cast<uint8_t>((hi << 4) | lo);
+        if (b == 0) {
+            byteVal = static_cast<uint8_t>(byteVal + 0x40);
+        }
+        expectedEcho[b] = byteVal;
     }
 
     size_t pos = 0;
@@ -1469,10 +1621,19 @@ bool Elm327Client::parseHexResponse(const char* reqHex, const std::string& resp,
                 rawBytes[rawCount++] = static_cast<uint8_t>((hi << 4) | lo);
             }
 
-            if (rawCount > echoBytes && (!checkSvc || rawBytes[0] == expectedSvc)) {
-                outLen = rawCount - echoBytes;
-                std::memcpy(outData, rawBytes + echoBytes, outLen);
-                return true;
+            if (rawCount > echoBytes) {
+                bool echoMatch = true;
+                for (size_t b = 0; b < echoBytes; ++b) {
+                    if (rawBytes[b] != expectedEcho[b]) {
+                        echoMatch = false;
+                        break;
+                    }
+                }
+                if (echoMatch) {
+                    outLen = rawCount - echoBytes;
+                    std::memcpy(outData, rawBytes + echoBytes, outLen);
+                    return true;
+                }
             }
         }
 
@@ -1505,8 +1666,6 @@ void Elm327Client::runPollStep() {
     std::string resp;
 
     if (std::strcmp(_activeHeader, p.header) != 0) {
-        std::strncpy(_activeHeader, p.header, sizeof(_activeHeader) - 1);
-        _activeHeader[sizeof(_activeHeader) - 1] = '\0';
         char hdrCmd[16];
         if (p.header[0] != '\0') {
             std::snprintf(hdrCmd, sizeof(hdrCmd), "ATSH%s", p.header);
@@ -1517,28 +1676,53 @@ void Elm327Client::runPollStep() {
             vTaskDelay(pdMS_TO_TICKS(20));
             return;
         }
+        std::strncpy(_activeHeader, p.header, sizeof(_activeHeader) - 1);
+        _activeHeader[sizeof(_activeHeader) - 1] = '\0';
         vTaskDelay(pdMS_TO_TICKS(15));
     }
 
+    bool pollFailure = false;
+    char rawHex[25] = "";
+
     if (sendAtAndWait(p.requestHex, 800, resp, txWithResp)) {
-        uint8_t data[32];
+        uint8_t data[64];
         size_t dataLen = 0;
+        bool formulaOk = false;
+        float val = 0.0f;
         if (parseHexResponse(p.requestHex, resp, data, dataLen)) {
-            bool ok = false;
-            const float val = evalObdFormula(p, data, dataLen, &ok);
-            if (ok && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            val = evalObdFormula(p, data, dataLen, &formulaOk);
+        }
+
+        extractCompactRawReply(resp, rawHex, sizeof(rawHex));
+
+        if (formulaOk) {
+            char valStr[16] = "--";
+            formatMetricValueForDiag(p, val, valStr, sizeof(valStr));
+            if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
                 applyObdMetricValue(_obdTelemetry, p, val);
                 _pidFailCount[idx] = 0;
+                setPidDiag(_pidDiag[idx], p.id, p.requestHex, true, valStr, 0, rawHex);
                 xSemaphoreGive(_mutex);
             }
         } else {
-            if (_pidFailCount[idx] < 255) {
-                ++_pidFailCount[idx];
-            }
-            if (_pidFailCount[idx] >= 3 && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            pollFailure = true;
+        }
+    } else if (g_clientConnected && g_bleClient && g_bleClient->isConnected() && !hasInterruptCmd()) {
+        std::strncpy(rawHex, "TIMEOUT", sizeof(rawHex) - 1);
+        rawHex[sizeof(rawHex) - 1] = '\0';
+        pollFailure = true;
+    }
+
+    if (pollFailure) {
+        if (_pidFailCount[idx] < 255) {
+            ++_pidFailCount[idx];
+        }
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            if (_pidFailCount[idx] >= 3) {
                 _obdTelemetry.setValid(p.id, false);
-                xSemaphoreGive(_mutex);
             }
+            setPidDiag(_pidDiag[idx], p.id, p.requestHex, false, "--", _pidFailCount[idx], rawHex);
+            xSemaphoreGive(_mutex);
         }
     }
 

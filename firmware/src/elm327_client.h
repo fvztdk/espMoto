@@ -23,6 +23,7 @@ public:
     void requestUnpair();
     void requestReconnect();
     void requestStatusPush();
+    void setMonitorEnabled(bool enabled);
 
     void getStatusSnapshot(ObdPairingStatus& out) const;
     bool popPendingEvent(std::string& outEvent);
@@ -85,6 +86,12 @@ private:
     size_t _evtHead = 0;
     size_t _evtTail = 0;
     size_t _evtCount = 0;
+
+    // Live PID monitor diagnostics (protected by _mutex)
+    bool _monitorEnabled = false;
+    bool _monitorPushImmediate = false;
+    uint32_t _lastMonitorPushMs = 0;
+    ObdPidDiag _pidDiag[MAX_OBD_PARAMS];
 
     // ELM RX buffer & response state (protected by _mutex)
     std::string _rxBuffer;
