@@ -1519,8 +1519,48 @@ void UiRenderer::updateTelemetryScreen(const BikeTelemetry& bike, const ObdDispl
     lv_obj_set_style_arc_color(_telRpmArc, rgb(rpmArcHex), LV_PART_INDICATOR);
 
     // Bike name suppressed: show only OBD connection status
-    const char* hdrText = bike.obdConnected ? "OBD OK" : "NO OBD";
-    uint32_t hdrHex = bike.obdConnected ? HEX_GREEN : HEX_MUTED;
+    const char* hdrText = "NO OBD";
+    uint32_t hdrHex = HEX_MUTED;
+    if (bike.simOverride && bike.obdLinkState != ObdLinkState::READY) {
+        hdrText = "SIM OBD";
+        hdrHex = HEX_AMBER;
+    } else {
+        switch (bike.obdLinkState) {
+            case ObdLinkState::READY:
+                hdrText = "OBD OK";
+                hdrHex = HEX_GREEN;
+                break;
+            case ObdLinkState::UNPAIRED:
+                hdrText = "PAIR OBD";
+                hdrHex = HEX_MUTED;
+                break;
+            case ObdLinkState::SCANNING:
+                hdrText = "SCANNING";
+                hdrHex = HEX_AMBER;
+                break;
+            case ObdLinkState::CONNECTING:
+            case ObdLinkState::DISCOVERING:
+                hdrText = "CONNECTING";
+                hdrHex = HEX_AMBER;
+                break;
+            case ObdLinkState::BONDING:
+                hdrText = "BONDING";
+                hdrHex = HEX_AMBER;
+                break;
+            case ObdLinkState::INIT_ELM:
+                hdrText = "ELM INIT";
+                hdrHex = HEX_AMBER;
+                break;
+            case ObdLinkState::BACKOFF:
+                hdrText = "NO OBD";
+                hdrHex = HEX_MUTED;
+                break;
+            case ObdLinkState::ERROR:
+                hdrText = "OBD ERR";
+                hdrHex = HEX_RED;
+                break;
+        }
+    }
     lv_label_set_text(_telHeaderLabel, hdrText);
     lv_obj_set_style_text_color(_telHeaderLabel, rgb(hdrHex), 0);
 

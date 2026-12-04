@@ -18,6 +18,18 @@ enum class MetricId : uint8_t {
     ABS_TC           = 11
 };
 
+enum class ObdLinkState : uint8_t {
+    UNPAIRED = 0,
+    SCANNING,
+    CONNECTING,
+    BONDING,
+    DISCOVERING,
+    INIT_ELM,
+    READY,
+    BACKOFF,
+    ERROR
+};
+
 struct NavState {
     bool active = false;
     ManeuverType maneuver = ManeuverType::NONE;
@@ -31,6 +43,7 @@ struct NavState {
 struct BikeTelemetry {
     bool obdConnected = false;
     bool simOverride = false;
+    ObdLinkState obdLinkState = ObdLinkState::UNPAIRED;
     uint16_t rpm = 0;
     uint16_t speedKmh = 0;
     int16_t engineTempC = 0;
