@@ -40,6 +40,16 @@ struct ObdPairingStatus {
     char lastError[33] = "";
 };
 
+struct ObdPidDiag {
+    MetricId metricId = MetricId::NONE;
+    char reqHex[12] = "";
+    bool ok = false;
+    char valueStr[16] = "--";
+    uint8_t failCount = 0;
+    char lastRawHex[25] = "";
+    bool hasSample = false;
+};
+
 bool loadObdBindingFromNvs(ObdAdapterBinding& out);
 bool saveObdBindingToNvs(const ObdAdapterBinding& in);
 bool clearObdBindingFromNvs();
@@ -49,4 +59,5 @@ void sanitizePipeField(const char* src, char* dst, size_t dstSize);
 bool normalizeMacAddress(const char* raw, char* out, size_t outSize);
 std::string formatObdStatusEvent(const ObdPairingStatus& status);
 std::string formatObdScanDeviceEvent(const ObdScannedDevice& dev);
+std::string formatObdPidDiagEvent(const ObdPidDiag& diag);
 bool parseObdPairCommand(const std::string& raw, ObdAdapterBinding& out);
