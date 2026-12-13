@@ -273,6 +273,28 @@ std::string formatObdScanDeviceEvent(const ObdScannedDevice& dev) {
     return clampWireEvent(std::string(buf));
 }
 
+std::string formatObdPidDiagEvent(const ObdPidDiag& diag) {
+    char reqHex[12];
+    char valueStr[16];
+    char lastRawHex[25];
+
+    sanitizePipeField(diag.reqHex, reqHex, sizeof(reqHex));
+    sanitizePipeField(diag.valueStr[0] ? diag.valueStr : "--", valueStr, sizeof(valueStr));
+    sanitizePipeField(diag.lastRawHex, lastRawHex, sizeof(lastRawHex));
+
+    char buf[160];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "P|%u|%s|%u|%s|%u|%s",
+                  static_cast<unsigned>(diag.metricId),
+                  reqHex,
+                  diag.ok ? 1U : 0U,
+                  valueStr,
+                  static_cast<unsigned>(diag.failCount),
+                  lastRawHex);
+    return clampWireEvent(std::string(buf));
+}
+
 bool parseObdPairCommand(const std::string& raw, ObdAdapterBinding& out) {
     std::string trimmed = raw;
     while (!trimmed.empty() && (trimmed.back() == '\r' || trimmed.back() == '\n' || trimmed.back() == '\0')) {

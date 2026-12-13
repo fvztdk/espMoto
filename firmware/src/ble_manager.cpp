@@ -209,6 +209,10 @@ void handleObdPairCtrlCommand(const std::string& raw) {
         g_elmClient->requestReconnect();
     } else if (cmd == "STATUS") {
         g_elmClient->requestStatusPush();
+    } else if (cmd == "MON|1") {
+        g_elmClient->setMonitorEnabled(true);
+    } else if (cmd == "MON|0") {
+        g_elmClient->setMonitorEnabled(false);
     } else if (cmd.rfind("PAIR|", 0) == 0) {
         ObdAdapterBinding binding;
         if (parseObdPairCommand(cmd, binding)) {
@@ -231,6 +235,7 @@ class ServerCallbacks : public NimBLEServerCallbacks {
         g_cfgRxBuffer.clear();
         if (g_elmClient) {
             g_elmClient->requestStopScan();
+            g_elmClient->setMonitorEnabled(false);
         }
         if (g_navState) {
             g_navState->active = false;
