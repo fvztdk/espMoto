@@ -137,6 +137,14 @@ class ElmClientCallbacks : public NimBLEClientCallbacks {
         }
     }
 
+    bool onConnParamsUpdateRequest(NimBLEClient* /*pClient*/, const ble_gap_upd_params* params) override {
+        // Reject peripheral power-saving intervals > 30 ms or non-zero slave latency
+        if (params && (params->itvl_max > 24 || params->latency > 0)) {
+            return false;
+        }
+        return true;
+    }
+
     void onPassKeyEntry(NimBLEConnInfo& connInfo) override {
         uint32_t pin = 0;
         if (g_instance && g_instance->getActivePasskey(pin)) {
@@ -170,6 +178,54 @@ int hexVal(char c) {
 bool isFastMetric(MetricId id) {
     return id == MetricId::RPM || id == MetricId::SPEED ||
            id == MetricId::GEAR || id == MetricId::THROTTLE;
+}
+
+bool isMetricDisplayed(const ObdDisplayConfig& disp, MetricId id) {
+    return id == MetricId::RPM ||
+           id == disp.centerSlot ||
+           id == disp.bottomLeftSlot ||
+           id == disp.bottomRightSlot ||
+           id == disp.bottomCenterSlot;
+}
+
+struct ElmReplyFlags {
+    bool elmRebooted = false;
+    bool busLost = false;
+    bool badCmd = false;
+    bool noData = false;
+};
+
+ElmReplyFlags classifyElmReply(const std::string& resp) {
+    ElmReplyFlags flags;
+    std::string compact;
+    compact.reserve(resp.size());
+    for (char c : resp) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (!std::isspace(uc) && c != '>') {
+            compact.push_back(static_cast<char>(std::toupper(uc)));
+        }
+    }
+    if (compact.find("ELM327") != std::string::npos) {
+        flags.elmRebooted = true;
+    }
+    if (compact.find("UNABLETOCONNECT") != std::string::npos ||
+        compact.find("BUSINIT") != std::string::npos ||
+        compact.find("BUSERROR") != std::string::npos ||
+        compact.find("CANERROR") != std::string::npos ||
+        compact.find("STOPPED") != std::string::npos ||
+        compact.find("FBERROR") != std::string::npos ||
+        compact.find("DATAERROR") != std::string::npos ||
+        compact.find("ACTALERT") != std::string::npos ||
+        compact.find("LPALERT") != std::string::npos) {
+        flags.busLost = true;
+    }
+    if (compact.find('?') != std::string::npos) {
+        flags.badCmd = true;
+    }
+    if (compact.find("NODATA") != std::string::npos) {
+        flags.noData = true;
+    }
+    return flags;
 }
 
 std::string trimLine(const std::string& s) {
@@ -343,6 +399,19 @@ void setPidDiag(ObdPidDiag& diag,
     diag.hasSample = true;
 }
 
+void applySuccessfulPidSample(const ObdParamConfig& p,
+                              float val,
+                              const char* rawHex,
+                              BikeTelemetry& telemetry,
+                              uint8_t& failCount,
+                              ObdPidDiag& diag) {
+    char valStr[16] = "--";
+    formatMetricValueForDiag(p, val, valStr, sizeof(valStr));
+    applyObdMetricValue(telemetry, p, val);
+    failCount = 0;
+    setPidDiag(diag, p.id, p.requestHex, true, valStr, 0, rawHex);
+}
+
 void resetPidDiagArray(ObdPidDiag* diagArray, size_t count) {
     for (size_t i = 0; i < count; ++i) {
         diagArray[i] = ObdPidDiag{};
@@ -411,12 +480,19 @@ bool Elm327Client::isConnected() const {
     return ready;
 }
 
+void Elm327Client::notifyTask() {
+    if (_taskHandle) {
+        xTaskNotifyGive(_taskHandle);
+    }
+}
+
 void Elm327Client::requestScan(bool includeAllDevices) {
     if (!_mutex) return;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         _stopScanRequested = false;
         _pendingCmd = includeAllDevices ? PendingCmd::SCAN_ALL : PendingCmd::SCAN_OBD;
         xSemaphoreGive(_mutex);
+        notifyTask();
     }
 }
 
@@ -430,6 +506,7 @@ void Elm327Client::requestStopScan() {
             _pendingCmd = PendingCmd::STOP_SCAN;
         }
         xSemaphoreGive(_mutex);
+        notifyTask();
     }
 }
 
@@ -440,6 +517,7 @@ void Elm327Client::requestPair(const ObdAdapterBinding& binding) {
         _pendingBinding = binding;
         _pendingCmd = PendingCmd::PAIR;
         xSemaphoreGive(_mutex);
+        notifyTask();
     }
 }
 
@@ -449,6 +527,7 @@ void Elm327Client::requestUnpair() {
         _stopScanRequested = true;
         _pendingCmd = PendingCmd::UNPAIR;
         xSemaphoreGive(_mutex);
+        notifyTask();
     }
 }
 
@@ -458,6 +537,7 @@ void Elm327Client::requestReconnect() {
         _stopScanRequested = true;
         _pendingCmd = PendingCmd::RECONNECT;
         xSemaphoreGive(_mutex);
+        notifyTask();
     }
 }
 
@@ -529,6 +609,7 @@ void Elm327Client::loop() {
     if (isReady) {
         _telemetry->simOverride = false;
         _telemetry->obdConnected = true;
+        _telemetry->obdEcuAwake = obdSnap.obdEcuAwake;
         _telemetry->rpm = obdSnap.rpm;
         _telemetry->speedKmh = obdSnap.speedKmh;
         _telemetry->engineTempC = obdSnap.engineTempC;
@@ -551,10 +632,12 @@ void Elm327Client::loop() {
         if (now - _telemetry->lastSimUpdateMs > 5000U) {
             _telemetry->simOverride = false;
             _telemetry->obdConnected = false;
+            _telemetry->obdEcuAwake = false;
             _telemetry->validMask = 0;
         }
     } else {
         _telemetry->obdConnected = false;
+        _telemetry->obdEcuAwake = false;
         _telemetry->validMask = 0;
     }
 }
@@ -689,12 +772,14 @@ void Elm327Client::handleTargetedScanResult(const char* macUpper, uint8_t addrTy
 
 void Elm327Client::handleRxBytes(const uint8_t* data, size_t len) {
     if (!_mutex || !data || len == 0) return;
+    bool notify = false;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         for (size_t i = 0; i < len; ++i) {
             char c = static_cast<char>(data[i]);
             if (c == '\0') continue;
             if (c == '>') {
                 _responseReady = true;
+                notify = true;
             } else {
                 if (c == '\r') {
                     c = '\n';
@@ -706,14 +791,19 @@ void Elm327Client::handleRxBytes(const uint8_t* data, size_t len) {
         }
         xSemaphoreGive(_mutex);
     }
+    if (notify) {
+        notifyTask();
+    }
 }
 
 void Elm327Client::handleClientDisconnect(int /*reason*/) {
     if (!_mutex) return;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
         _obdTelemetry.validMask = 0;
+        _obdTelemetry.obdEcuAwake = false;
         xSemaphoreGive(_mutex);
     }
+    notifyTask();
 }
 
 void Elm327Client::handleAuthComplete(bool encrypted, bool bonded) {
@@ -767,6 +857,7 @@ void Elm327Client::disconnectClientCleanly() {
     }
     _activeHeader[0] = '\0';
     _pendingHeaderSwitch = false;
+    _ecuAwake = false;
 }
 
 void Elm327Client::taskEntry(void* arg) {
@@ -804,10 +895,16 @@ void Elm327Client::taskLoop() {
 
         if (resetPidFails) {
             std::memset(_pidFailCount, 0, sizeof(_pidFailCount));
+            std::memset(_lastPidPollMs, 0, sizeof(_lastPidPollMs));
             _activeHeader[0] = '\0';
             _pendingHeaderSwitch = false;
             _pollIdx = 0;
             _pollCycle = 0;
+            _lastPollWasRpm = false;
+            _otherFastCursor = 0;
+            _slowCursor = 0;
+            _singleFrameHintSupported = true;
+            _singleFrameHintVerified = false;
         }
 
         if (cmd != PendingCmd::NONE) {
@@ -857,6 +954,8 @@ void Elm327Client::taskLoop() {
                     saveObdBindingToNvs(pendingBinding);
 
                     _consecutiveConnectFails = 0;
+                    _consecutiveAuthFails = 0;
+                    _ecuAwake = false;
                     _backoffMs = 3000;
                     _nextRetryAtMs = 0;
                     continue;
@@ -884,6 +983,8 @@ void Elm327Client::taskLoop() {
                     }
                     clearObdBindingFromNvs();
                     _consecutiveConnectFails = 0;
+                    _consecutiveAuthFails = 0;
+                    _ecuAwake = false;
                     _backoffMs = 3000;
                     _nextRetryAtMs = 0;
                     continue;
@@ -901,6 +1002,8 @@ void Elm327Client::taskLoop() {
                         xSemaphoreGive(_mutex);
                     }
                     _consecutiveConnectFails = 0;
+                    _consecutiveAuthFails = 0;
+                    _ecuAwake = false;
                     _backoffMs = 3000;
                     _nextRetryAtMs = 0;
                     continue;
@@ -918,7 +1021,7 @@ void Elm327Client::taskLoop() {
                     xSemaphoreGive(_mutex);
                 }
             }
-            vTaskDelay(pdMS_TO_TICKS(50));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
             continue;
         }
 
@@ -932,14 +1035,14 @@ void Elm327Client::taskLoop() {
                 setStateLocked(ObdLinkState::BACKOFF);
                 xSemaphoreGive(_mutex);
             }
-            vTaskDelay(pdMS_TO_TICKS(50));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
             continue;
         }
 
         // Wait during BACKOFF or ERROR hold period
         if (curState == ObdLinkState::BACKOFF || curState == ObdLinkState::ERROR) {
             if (static_cast<int32_t>(millis() - _nextRetryAtMs) < 0) {
-                vTaskDelay(pdMS_TO_TICKS(50));
+                ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
                 continue;
             }
         }
@@ -959,7 +1062,11 @@ void Elm327Client::taskLoop() {
         }
 
         if (curState == ObdLinkState::READY) {
-            runPollStep();
+            if (!_ecuAwake) {
+                runEcuWakeStep();
+            } else {
+                runPollStep();
+            }
             if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
                 const uint32_t now = millis();
                 if (_monitorEnabled && (_monitorPushImmediate || (now - _lastMonitorPushMs >= 1000U))) {
@@ -1141,6 +1248,7 @@ bool Elm327Client::runConnectAndDiscover() {
         }
         g_bleClient->setClientCallbacks(&g_clientCallbacks, false);
     }
+    g_bleClient->setConnectionParams(6, 12, 0, 400, 32, 16);
     g_bleClient->setConnectTimeout(5000);
 
     NimBLEAddress peerAddr(std::string(binding.mac), binding.addrType);
@@ -1152,8 +1260,10 @@ bool Elm327Client::runConnectAndDiscover() {
             return false;
         }
 
-        ++_consecutiveConnectFails;
-        if (_consecutiveConnectFails == 2) {
+        if (_consecutiveConnectFails < 250) {
+            ++_consecutiveConnectFails;
+        }
+        if (_consecutiveConnectFails >= 2 && (_consecutiveConnectFails % 2) == 0) {
             uint8_t foundType = binding.addrType;
             if (runTargetedMacScan(binding.mac, foundType)) {
                 if (foundType != binding.addrType) {
@@ -1175,6 +1285,10 @@ bool Elm327Client::runConnectAndDiscover() {
 
     if (!connected) {
         disconnectClientCleanly();
+        if (_consecutiveConnectFails >= 4 && (_consecutiveConnectFails % 4) == 0 && g_bleClient) {
+            NimBLEDevice::deleteClient(g_bleClient);
+            g_bleClient = nullptr;
+        }
         const uint32_t waitMs = _backoffMs;
         _backoffMs = (_backoffMs == 3000U) ? 5000U : 10000U;
         _nextRetryAtMs = millis() + waitMs;
@@ -1208,6 +1322,12 @@ bool Elm327Client::runConnectAndDiscover() {
         const NimBLEConnInfo info = g_bleClient->getConnInfo();
         if (!secOk || !info.isEncrypted()) {
             disconnectClientCleanly();
+            if (_consecutiveAuthFails < 250) {
+                ++_consecutiveAuthFails;
+            }
+            if (_consecutiveAuthFails >= 2 && NimBLEDevice::isBonded(peerAddr)) {
+                NimBLEDevice::deleteBond(peerAddr);
+            }
             _nextRetryAtMs = millis() + 15000U;
             _backoffMs = 5000U;
             if (!hasInterruptCmd()) {
@@ -1224,6 +1344,11 @@ bool Elm327Client::runConnectAndDiscover() {
             _status.bonded = info.isBonded() || binding.bondRequired || (binding.pin[0] != '\0');
             xSemaphoreGive(_mutex);
         }
+    }
+    _consecutiveAuthFails = 0;
+
+    if (g_bleClient->isConnected()) {
+        g_bleClient->updateConnParams(6, 12, 0, 400);
     }
 
     if (hasInterruptCmd() || !g_bleClient->isConnected()) {
@@ -1342,6 +1467,12 @@ bool Elm327Client::runConnectAndDiscover() {
             }
             if (!g_bleClient->secureConnection(false)) {
                 disconnectClientCleanly();
+                if (_consecutiveAuthFails < 250) {
+                    ++_consecutiveAuthFails;
+                }
+                if (_consecutiveAuthFails >= 2 && NimBLEDevice::isBonded(peerAddr)) {
+                    NimBLEDevice::deleteBond(peerAddr);
+                }
                 _nextRetryAtMs = millis() + 15000U;
                 _backoffMs = 5000U;
                 if (!hasInterruptCmd()) {
@@ -1353,6 +1484,7 @@ bool Elm327Client::runConnectAndDiscover() {
                 }
                 return false;
             }
+            _consecutiveAuthFails = 0;
             info = g_bleClient->getConnInfo();
             if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
                 _status.bonded = info.isBonded();
@@ -1415,6 +1547,7 @@ bool Elm327Client::writeRawTx(const char* cmd, bool txWithResp) {
 
 bool Elm327Client::sendAtAndWait(const char* cmd, uint32_t timeoutMs, std::string& outResp, bool txWithResp) {
     outResp.clear();
+    ulTaskNotifyTake(pdTRUE, 0);
     if (!writeRawTx(cmd, txWithResp)) {
         return false;
     }
@@ -1436,11 +1569,35 @@ bool Elm327Client::sendAtAndWait(const char* cmd, uint32_t timeoutMs, std::strin
         if (ready) {
             return true;
         }
-        if (millis() - startMs >= timeoutMs) {
+        const uint32_t elapsed = millis() - startMs;
+        if (elapsed >= timeoutMs) {
             return false;
         }
-        vTaskDelay(pdMS_TO_TICKS(20));
+        const uint32_t waitMs = std::min<uint32_t>(timeoutMs - elapsed, 50U);
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(waitMs));
     }
+}
+
+bool Elm327Client::isCanBusActive(ObdProtocol cfgProto) const {
+    if (_detectedProtoDigit != '\0') {
+        return (_detectedProtoDigit >= '6' && _detectedProtoDigit <= '9') ||
+               (_detectedProtoDigit >= 'A' && _detectedProtoDigit <= 'C');
+    }
+    return cfgProto == ObdProtocol::ISO_15765_11_500 ||
+           cfgProto == ObdProtocol::ISO_15765_29_500 ||
+           cfgProto == ObdProtocol::AUTO;
+}
+
+bool Elm327Client::applyDefaultHeaderForProtocol(ObdProtocol cfgProto, bool txWithResp) {
+    const char* hdrCmd = "ATSH686AF1";
+    if (isCanBusActive(cfgProto)) {
+        hdrCmd = "ATSH7DF";
+    } else if (_detectedProtoDigit == '4' || _detectedProtoDigit == '5' ||
+               cfgProto == ObdProtocol::ISO_14230_KWP_FAST) {
+        hdrCmd = "ATSHC133F1";
+    }
+    std::string resp;
+    return sendAtAndWait(hdrCmd, 800, resp, txWithResp);
 }
 
 bool Elm327Client::runElmInit() {
@@ -1449,9 +1606,30 @@ bool Elm327Client::runElmInit() {
     if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
         cfg = _config;
         txWithResp = _binding.txWriteWithResp;
+        _obdTelemetry.validMask = 0;
+        _obdTelemetry.obdEcuAwake = false;
         setStateLocked(ObdLinkState::INIT_ELM, "");
         xSemaphoreGive(_mutex);
     }
+
+    _detectedProtoDigit = '\0';
+    _singleFrameHintSupported = true;
+    _singleFrameHintVerified = false;
+    _ecuAwake = false;
+    _consecutiveBusFails = 0;
+    _consecutiveTimeouts = 0;
+    _consecutiveAllFails = 0;
+    _consecutiveWakeFails = 0;
+    _consecutiveWakeTimeouts = 0;
+    _activeHeader[0] = '\0';
+    _pendingHeaderSwitch = false;
+    _pollIdx = 0;
+    _pollCycle = 0;
+    _lastPollWasRpm = false;
+    _otherFastCursor = 0;
+    _slowCursor = 0;
+    std::memset(_lastPidPollMs, 0, sizeof(_lastPidPollMs));
+    std::memset(_pidFailCount, 0, sizeof(_pidFailCount));
 
     std::string resp;
     bool atzOk = false;
@@ -1481,6 +1659,15 @@ bool Elm327Client::runElmInit() {
     const char* setupCmds[] = {"ATE0", "ATL0", "ATS0", "ATH0", "ATAT1"};
     for (const char* cmd : setupCmds) {
         if (!sendAtAndWait(cmd, 1200, resp, txWithResp)) {
+            if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+                return false;
+            }
+        }
+    }
+
+    if (cfg.protocol == ObdProtocol::ISO_15765_11_500 ||
+        cfg.protocol == ObdProtocol::ISO_15765_29_500) {
+        if (!sendAtAndWait("ATAT2", 800, resp, txWithResp)) {
             if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
                 return false;
             }
@@ -1535,32 +1722,305 @@ bool Elm327Client::runElmInit() {
         std::strncpy(_status.protocol, protoCmd, sizeof(_status.protocol) - 1);
         _status.protocol[sizeof(_status.protocol) - 1] = '\0';
         _status.bonded = info.isBonded() || _binding.bondRequired || (_binding.pin[0] != '\0');
-        setStateLocked(ObdLinkState::READY, "");
         xSemaphoreGive(_mutex);
+    }
+
+    const bool awake = probeEcuWake(true);
+    if (!g_clientConnected || !g_bleClient || !g_bleClient->isConnected() || hasInterruptCmd()) {
+        return false;
     }
 
     _backoffMs = 3000;
     _consecutiveConnectFails = 0;
-    _activeHeader[0] = '\0';
-    _pendingHeaderSwitch = false;
+
+    if (awake) {
+        _ecuAwake = true;
+        _nextWakeProbeAtMs = 0;
+        if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+            _obdTelemetry.obdEcuAwake = true;
+            setStateLocked(ObdLinkState::READY, "");
+            xSemaphoreGive(_mutex);
+        }
+    } else {
+        _ecuAwake = false;
+        _nextWakeProbeAtMs = millis() + 1500U;
+        if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+            _obdTelemetry.validMask = 0;
+            _obdTelemetry.obdEcuAwake = false;
+            setStateLocked(ObdLinkState::READY, "ECU_WAIT");
+            xSemaphoreGive(_mutex);
+        }
+    }
     return true;
 }
 
-int Elm327Client::nextEnabledParamIndex(const ObdConfig& cfg) {
-    if (cfg.paramCount == 0) return -1;
-    for (uint8_t step = 0; step < cfg.paramCount; ++step) {
-        uint8_t idx = (_pollIdx + step) % cfg.paramCount;
-        const ObdParamConfig& p = cfg.params[idx];
-        if (!p.enabled || p.requestHex[0] == '\0') continue;
-        // Back off PIDs that returned 7F / NO DATA repeatedly (poll every 20th cycle)
-        if (_pidFailCount[idx] >= 3 && (_pollCycle % 20) != 0) continue;
-        // Slow metrics (Temp, Voltage, Intake) polled every 5th cycle
-        if (!isFastMetric(p.id) && (_pollCycle % 5) != 0) continue;
-        _pollIdx = (idx + 1) % cfg.paramCount;
-        if (_pollIdx == 0) ++_pollCycle;
-        return static_cast<int>(idx);
+bool Elm327Client::probeEcuWake(bool initialCheck) {
+    ObdConfig cfg;
+    bool txWithResp = false;
+    if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        cfg = _config;
+        txWithResp = _binding.txWriteWithResp;
+        xSemaphoreGive(_mutex);
+    } else {
+        return false;
     }
-    ++_pollCycle;
+
+    std::string resp;
+    if (!initialCheck) {
+        if (!sendAtAndWait("ATPC", 1000, resp, txWithResp)) {
+            if (!g_clientConnected || !g_bleClient || !g_bleClient->isConnected() || hasInterruptCmd()) {
+                return false;
+            }
+            if (_consecutiveWakeTimeouts < 250) {
+                ++_consecutiveWakeTimeouts;
+            }
+            if (_consecutiveWakeTimeouts >= 2) {
+                runElmInit();
+            }
+            return false;
+        }
+        _consecutiveWakeTimeouts = 0;
+        _activeHeader[0] = '\0';
+
+        if (_consecutiveWakeFails > 0 && (_consecutiveWakeFails % 4) == 0) {
+            char protoCmd[8];
+            std::snprintf(protoCmd, sizeof(protoCmd), "ATSP%u", static_cast<unsigned>(cfg.protocol));
+            sendAtAndWait(protoCmd, 1500, resp, txWithResp);
+            if (!g_clientConnected || !g_bleClient || !g_bleClient->isConnected() || hasInterruptCmd()) {
+                return false;
+            }
+            if (sendAtAndWait("ATRV", 1000, resp, txWithResp)) {
+                std::string vline = extractLastCleanLine(resp, "ATRV");
+                std::string compact;
+                compact.reserve(vline.size());
+                for (char c : vline) {
+                    if (c != ' ' && c != '\t') compact.push_back(c);
+                }
+                if (!compact.empty() && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    sanitizePipeField(compact.c_str(), _status.voltage, sizeof(_status.voltage));
+                    xSemaphoreGive(_mutex);
+                }
+            }
+        }
+    }
+
+    int probeIdx = -1;
+    for (uint8_t i = 0; i < cfg.paramCount && i < MAX_OBD_PARAMS; ++i) {
+        if (cfg.params[i].enabled && cfg.params[i].requestHex[0] != '\0' &&
+            cfg.params[i].id == MetricId::RPM) {
+            probeIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (probeIdx < 0) {
+        for (uint8_t i = 0; i < cfg.paramCount && i < MAX_OBD_PARAMS; ++i) {
+            if (cfg.params[i].enabled && cfg.params[i].requestHex[0] != '\0') {
+                probeIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+
+    const char* probeReq = (probeIdx >= 0) ? cfg.params[probeIdx].requestHex : "0100";
+    if (probeIdx >= 0 && cfg.params[probeIdx].header[0] != '\0') {
+        char hdrCmd[16];
+        std::snprintf(hdrCmd, sizeof(hdrCmd), "ATSH%s", cfg.params[probeIdx].header);
+        if (!sendAtAndWait(hdrCmd, 1000, resp, txWithResp)) {
+            return false;
+        }
+        std::strncpy(_activeHeader, cfg.params[probeIdx].header, sizeof(_activeHeader) - 1);
+        _activeHeader[sizeof(_activeHeader) - 1] = '\0';
+    }
+
+    // Wait up to 5000 ms so KWP2000 BUS INIT / ATSP0 SEARCHING completes cleanly
+    const bool gotReply = sendAtAndWait(probeReq, 5000, resp, txWithResp);
+    if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+        return false;
+    }
+
+    if (gotReply) {
+        _consecutiveWakeTimeouts = 0;
+        const ElmReplyFlags flags = classifyElmReply(resp);
+        if (!initialCheck && flags.elmRebooted) {
+            runElmInit();
+            return false;
+        }
+
+        uint8_t data[64];
+        size_t dataLen = 0;
+        bool wakeOk = parseHexResponse(probeReq, resp, data, dataLen);
+        float decodedVal = 0.0f;
+        if (wakeOk && probeIdx >= 0) {
+            wakeOk = false;
+            decodedVal = evalObdFormula(cfg.params[probeIdx], data, dataLen, &wakeOk);
+        }
+
+        if (wakeOk) {
+            char rawHex[25] = "";
+            extractCompactRawReply(resp, rawHex, sizeof(rawHex));
+
+            std::string auxResp;
+            if (sendAtAndWait("ATDPN", 800, auxResp, txWithResp)) {
+                std::string dpn = extractLastCleanLine(auxResp, "ATDPN");
+                if (!dpn.empty()) {
+                    char last = static_cast<char>(std::toupper(static_cast<unsigned char>(dpn.back())));
+                    if (std::isxdigit(static_cast<unsigned char>(last)) && last != '0') {
+                        _detectedProtoDigit = last;
+                    }
+                }
+            }
+            if (cfg.protocol == ObdProtocol::AUTO && isCanBusActive(cfg.protocol)) {
+                sendAtAndWait("ATAT2", 800, auxResp, txWithResp);
+            }
+            if (sendAtAndWait("ATRV", 800, auxResp, txWithResp)) {
+                std::string vline = extractLastCleanLine(auxResp, "ATRV");
+                std::string compact;
+                compact.reserve(vline.size());
+                for (char c : vline) {
+                    if (c != ' ' && c != '\t') compact.push_back(c);
+                }
+                if (!compact.empty() && xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                    sanitizePipeField(compact.c_str(), _status.voltage, sizeof(_status.voltage));
+                    xSemaphoreGive(_mutex);
+                }
+            }
+
+            const uint32_t now = millis();
+            _ecuAwake = true;
+            _consecutiveBusFails = 0;
+            _consecutiveTimeouts = 0;
+            _consecutiveAllFails = 0;
+            _consecutiveWakeFails = 0;
+            _consecutiveWakeTimeouts = 0;
+            _lastAnyPidOkMs = now;
+            _singleFrameHintSupported = true;
+            _singleFrameHintVerified = false;
+            _lastPollWasRpm = false;
+            std::memset(_pidFailCount, 0, sizeof(_pidFailCount));
+            std::memset(_lastPidPollMs, 0, sizeof(_lastPidPollMs));
+
+            if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+                _obdTelemetry.obdEcuAwake = true;
+                if (probeIdx >= 0) {
+                    applySuccessfulPidSample(cfg.params[probeIdx],
+                                             decodedVal,
+                                             rawHex,
+                                             _obdTelemetry,
+                                             _pidFailCount[probeIdx],
+                                             _pidDiag[probeIdx]);
+                    _lastPidPollMs[probeIdx] = now;
+                }
+                if (!initialCheck) {
+                    setStateLocked(ObdLinkState::READY, "");
+                }
+                xSemaphoreGive(_mutex);
+            }
+            return true;
+        }
+    } else {
+        if (_consecutiveWakeTimeouts < 250) {
+            ++_consecutiveWakeTimeouts;
+        }
+        if (!initialCheck && _consecutiveWakeTimeouts >= 2) {
+            runElmInit();
+            return false;
+        }
+    }
+
+    if (_consecutiveWakeFails < 250) {
+        ++_consecutiveWakeFails;
+    }
+    return false;
+}
+
+void Elm327Client::runEcuWakeStep() {
+    while (static_cast<int32_t>(millis() - _nextWakeProbeAtMs) < 0) {
+        if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+            return;
+        }
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+    }
+
+    if (!probeEcuWake(false)) {
+        _nextWakeProbeAtMs = millis() + 1500U;
+    }
+}
+
+void Elm327Client::enterEcuWait(const char* diagReason) {
+    (void)diagReason;
+    _ecuAwake = false;
+    _consecutiveBusFails = 0;
+    _consecutiveTimeouts = 0;
+    _consecutiveAllFails = 0;
+    _consecutiveWakeFails = 0;
+    _consecutiveWakeTimeouts = 0;
+    _nextWakeProbeAtMs = millis() + 500U;
+    std::memset(_pidFailCount, 0, sizeof(_pidFailCount));
+    std::memset(_lastPidPollMs, 0, sizeof(_lastPidPollMs));
+
+    if (xSemaphoreTake(_mutex, portMAX_DELAY) == pdTRUE) {
+        _obdTelemetry.validMask = 0;
+        _obdTelemetry.obdEcuAwake = false;
+        setStateLocked(ObdLinkState::READY, "ECU_WAIT");
+        xSemaphoreGive(_mutex);
+    }
+}
+
+int Elm327Client::selectNextPollIndex(const ObdConfig& cfg, bool monitorEnabled, uint32_t nowMs) {
+    if (cfg.paramCount == 0) return -1;
+
+    auto isEligible = [&](uint8_t i) -> bool {
+        const ObdParamConfig& p = cfg.params[i];
+        if (!p.enabled || p.requestHex[0] == '\0') return false;
+        if (!monitorEnabled && !isMetricDisplayed(cfg.display, p.id)) return false;
+        if (_pidFailCount[i] >= 3 &&
+            _lastPidPollMs[i] != 0 &&
+            (nowMs - _lastPidPollMs[i]) < 15000U) {
+            return false;
+        }
+        return true;
+    };
+
+    int rpmIdx = -1;
+    for (uint8_t i = 0; i < cfg.paramCount; ++i) {
+        if (cfg.params[i].id == MetricId::RPM && isEligible(i)) {
+            rpmIdx = static_cast<int>(i);
+            break;
+        }
+    }
+
+    if (rpmIdx >= 0 && !_lastPollWasRpm) {
+        _lastPollWasRpm = true;
+        return rpmIdx;
+    }
+
+    const uint32_t slowIntervalMs = monitorEnabled ? 2500U : 6000U;
+    for (uint8_t step = 0; step < cfg.paramCount; ++step) {
+        uint8_t idx = (_slowCursor + step) % cfg.paramCount;
+        if (!isEligible(idx)) continue;
+        if (isFastMetric(cfg.params[idx].id)) continue;
+        if (_lastPidPollMs[idx] == 0 || (nowMs - _lastPidPollMs[idx]) >= slowIntervalMs) {
+            _slowCursor = (idx + 1) % cfg.paramCount;
+            _lastPollWasRpm = false;
+            return static_cast<int>(idx);
+        }
+    }
+
+    for (uint8_t step = 0; step < cfg.paramCount; ++step) {
+        uint8_t idx = (_otherFastCursor + step) % cfg.paramCount;
+        if (!isEligible(idx)) continue;
+        const MetricId id = cfg.params[idx].id;
+        if (isFastMetric(id) && id != MetricId::RPM) {
+            _otherFastCursor = (idx + 1) % cfg.paramCount;
+            _lastPollWasRpm = false;
+            return static_cast<int>(idx);
+        }
+    }
+
+    if (rpmIdx >= 0) {
+        _lastPollWasRpm = true;
+        return rpmIdx;
+    }
     return -1;
 }
 
@@ -1647,73 +2107,152 @@ bool Elm327Client::parseHexResponse(const char* reqHex, const std::string& resp,
 void Elm327Client::runPollStep() {
     ObdConfig cfg;
     bool txWithResp = false;
+    bool monitorEnabled = false;
     if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
         cfg = _config;
         txWithResp = _binding.txWriteWithResp;
+        monitorEnabled = _monitorEnabled;
         xSemaphoreGive(_mutex);
     } else {
-        vTaskDelay(pdMS_TO_TICKS(20));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
         return;
     }
 
-    const int idx = nextEnabledParamIndex(cfg);
+    const uint32_t now = millis();
+    const int idx = selectNextPollIndex(cfg, monitorEnabled, now);
     if (idx < 0) {
-        vTaskDelay(pdMS_TO_TICKS(40));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30));
         return;
     }
 
+    _lastPidPollMs[idx] = now;
     const ObdParamConfig& p = cfg.params[idx];
     std::string resp;
 
     if (std::strcmp(_activeHeader, p.header) != 0) {
-        char hdrCmd[16];
+        bool hdrOk = false;
         if (p.header[0] != '\0') {
+            char hdrCmd[16];
             std::snprintf(hdrCmd, sizeof(hdrCmd), "ATSH%s", p.header);
+            hdrOk = sendAtAndWait(hdrCmd, 800, resp, txWithResp);
         } else {
-            std::snprintf(hdrCmd, sizeof(hdrCmd), "ATSH7DF");
+            hdrOk = applyDefaultHeaderForProtocol(cfg.protocol, txWithResp);
         }
-        if (!sendAtAndWait(hdrCmd, 800, resp, txWithResp)) {
-            vTaskDelay(pdMS_TO_TICKS(20));
+        if (!hdrOk) {
+            if (hasInterruptCmd() || !g_clientConnected || !g_bleClient || !g_bleClient->isConnected()) {
+                return;
+            }
+            if (_consecutiveTimeouts < 250) ++_consecutiveTimeouts;
+            if (_consecutiveBusFails < 250) ++_consecutiveBusFails;
+            if (_consecutiveAllFails < 250) ++_consecutiveAllFails;
+            if (_consecutiveTimeouts >= 3) {
+                runElmInit();
+                return;
+            }
+            if (_consecutiveBusFails >= 2 || _consecutiveTimeouts >= 2) {
+                enterEcuWait();
+                return;
+            }
             return;
         }
         std::strncpy(_activeHeader, p.header, sizeof(_activeHeader) - 1);
         _activeHeader[sizeof(_activeHeader) - 1] = '\0';
-        vTaskDelay(pdMS_TO_TICKS(15));
     }
 
-    bool pollFailure = false;
-    char rawHex[25] = "";
+    const bool canUseHint = _singleFrameHintSupported &&
+                            std::strlen(p.requestHex) == 4 &&
+                            p.requestHex[0] == '0' &&
+                            p.requestHex[1] == '1' &&
+                            (static_cast<uint16_t>(p.byteOffset) + p.byteLength) <= 4U;
 
-    if (sendAtAndWait(p.requestHex, 800, resp, txWithResp)) {
-        uint8_t data[64];
-        size_t dataLen = 0;
-        bool formulaOk = false;
-        float val = 0.0f;
+    char wireReq[16];
+    if (canUseHint) {
+        std::snprintf(wireReq, sizeof(wireReq), "%s1", p.requestHex);
+    } else {
+        std::snprintf(wireReq, sizeof(wireReq), "%s", p.requestHex);
+    }
+
+    const bool canBus = isCanBusActive(cfg.protocol);
+    const uint32_t pollTimeoutMs = canBus ? 800U : 1200U;
+
+    uint8_t data[64];
+    size_t dataLen = 0;
+    bool formulaOk = false;
+    float val = 0.0f;
+
+    bool gotReply = sendAtAndWait(wireReq, pollTimeoutMs, resp, txWithResp);
+    if (gotReply) {
+        if (classifyElmReply(resp).elmRebooted) {
+            runElmInit();
+            return;
+        }
         if (parseHexResponse(p.requestHex, resp, data, dataLen)) {
             val = evalObdFormula(p, data, dataLen, &formulaOk);
         }
+    }
 
-        extractCompactRawReply(resp, rawHex, sizeof(rawHex));
-
-        if (formulaOk) {
-            char valStr[16] = "--";
-            formatMetricValueForDiag(p, val, valStr, sizeof(valStr));
-            if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
-                applyObdMetricValue(_obdTelemetry, p, val);
-                _pidFailCount[idx] = 0;
-                setPidDiag(_pidDiag[idx], p.id, p.requestHex, true, valStr, 0, rawHex);
-                xSemaphoreGive(_mutex);
+    // Auto-fallback to plain request if single-frame trailing '1' hasn't been verified yet
+    if (canUseHint && !formulaOk && !_singleFrameHintVerified &&
+        g_clientConnected && g_bleClient && g_bleClient->isConnected() && !hasInterruptCmd()) {
+        std::string fallbackResp;
+        const bool fbReply = sendAtAndWait(p.requestHex, pollTimeoutMs, fallbackResp, txWithResp);
+        if (fbReply) {
+            resp = fallbackResp;
+            gotReply = true;
+            if (classifyElmReply(resp).elmRebooted) {
+                runElmInit();
+                return;
             }
-        } else {
-            pollFailure = true;
+            uint8_t fbData[64];
+            size_t fbLen = 0;
+            bool fbOk = false;
+            if (parseHexResponse(p.requestHex, fallbackResp, fbData, fbLen)) {
+                float fbVal = evalObdFormula(p, fbData, fbLen, &fbOk);
+                if (fbOk) {
+                    val = fbVal;
+                    formulaOk = true;
+                    _singleFrameHintSupported = false;
+                }
+            }
         }
+    }
+
+    char rawHex[25] = "";
+    if (gotReply) {
+        extractCompactRawReply(resp, rawHex, sizeof(rawHex));
     } else if (g_clientConnected && g_bleClient && g_bleClient->isConnected() && !hasInterruptCmd()) {
         std::strncpy(rawHex, "TIMEOUT", sizeof(rawHex) - 1);
         rawHex[sizeof(rawHex) - 1] = '\0';
-        pollFailure = true;
     }
 
-    if (pollFailure) {
+    if (formulaOk) {
+        if (canUseHint) {
+            _singleFrameHintVerified = true;
+        }
+        _consecutiveBusFails = 0;
+        _consecutiveTimeouts = 0;
+        _consecutiveAllFails = 0;
+        _lastAnyPidOkMs = millis();
+
+        if (xSemaphoreTake(_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+            _obdTelemetry.obdEcuAwake = true;
+            applySuccessfulPidSample(p, val, rawHex, _obdTelemetry, _pidFailCount[idx], _pidDiag[idx]);
+            xSemaphoreGive(_mutex);
+        }
+    } else if (g_clientConnected && g_bleClient && g_bleClient->isConnected() && !hasInterruptCmd()) {
+        if (!gotReply) {
+            if (_consecutiveTimeouts < 250) ++_consecutiveTimeouts;
+            if (_consecutiveBusFails < 250) ++_consecutiveBusFails;
+            if (_consecutiveAllFails < 250) ++_consecutiveAllFails;
+        } else {
+            _consecutiveTimeouts = 0;
+            const ElmReplyFlags flags = classifyElmReply(resp);
+            if (flags.busLost) {
+                _consecutiveBusFails = (_consecutiveBusFails <= 248) ? (_consecutiveBusFails + 2) : 250;
+            }
+            if (_consecutiveAllFails < 250) ++_consecutiveAllFails;
+        }
+
         if (_pidFailCount[idx] < 255) {
             ++_pidFailCount[idx];
         }
@@ -1724,7 +2263,19 @@ void Elm327Client::runPollStep() {
             setPidDiag(_pidDiag[idx], p.id, p.requestHex, false, "--", _pidFailCount[idx], rawHex);
             xSemaphoreGive(_mutex);
         }
+
+        const uint32_t failNow = millis();
+        if (_consecutiveTimeouts >= 3) {
+            runElmInit();
+            return;
+        }
+        if (_consecutiveBusFails >= 2 ||
+            _consecutiveTimeouts >= 2 ||
+            (_consecutiveAllFails >= 4 && (failNow - _lastAnyPidOkMs >= 2500U))) {
+            enterEcuWait();
+            return;
+        }
     }
 
-    vTaskDelay(pdMS_TO_TICKS(40));
+    vTaskDelay(pdMS_TO_TICKS(canBus ? 2 : 5));
 }

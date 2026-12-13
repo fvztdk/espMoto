@@ -42,6 +42,7 @@ struct NavState {
 
 struct BikeTelemetry {
     bool obdConnected = false;
+    bool obdEcuAwake = false;
     bool simOverride = false;
     ObdLinkState obdLinkState = ObdLinkState::UNPAIRED;
     uint16_t rpm = 0;

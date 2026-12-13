@@ -107,9 +107,29 @@ private:
     // Polling state (owned by elm327_task)
     uint8_t _pollIdx = 0;
     uint16_t _pollCycle = 0;
+    uint32_t _lastPidPollMs[MAX_OBD_PARAMS] = {};
+    bool _lastPollWasRpm = false;
+    uint8_t _otherFastCursor = 0;
+    uint8_t _slowCursor = 0;
     char _activeHeader[8] = "";
     bool _pendingHeaderSwitch = false;
     uint8_t _pidFailCount[MAX_OBD_PARAMS] = {};
+
+    // Protocol & fast-polling state (owned by elm327_task)
+    char _detectedProtoDigit = '\0';
+    bool _singleFrameHintSupported = true;
+    bool _singleFrameHintVerified = false;
+
+    // ECU wake & bus-loss recovery state (owned by elm327_task)
+    bool _ecuAwake = false;
+    uint32_t _lastAnyPidOkMs = 0;
+    uint32_t _nextWakeProbeAtMs = 0;
+    uint8_t _consecutiveBusFails = 0;
+    uint8_t _consecutiveTimeouts = 0;
+    uint8_t _consecutiveAllFails = 0;
+    uint8_t _consecutiveWakeFails = 0;
+    uint8_t _consecutiveWakeTimeouts = 0;
+    uint8_t _consecutiveAuthFails = 0;
 
     // Reconnect / backoff state (owned by elm327_task)
     uint8_t _consecutiveConnectFails = 0;
@@ -119,6 +139,7 @@ private:
     static void taskEntry(void* arg);
     void taskLoop();
 
+    void notifyTask();
     void pushEventLocked(const std::string& evt);
     void setStateLocked(ObdLinkState state, const char* err = nullptr);
     bool hasInterruptCmdLocked() const;
@@ -132,10 +153,15 @@ private:
     bool runTargetedMacScan(const char* targetMac, uint8_t& outAddrType);
     bool runConnectAndDiscover();
     bool runElmInit();
+    bool isCanBusActive(ObdProtocol cfgProto) const;
+    bool applyDefaultHeaderForProtocol(ObdProtocol cfgProto, bool txWithResp);
+    bool probeEcuWake(bool initialCheck);
+    void runEcuWakeStep();
+    void enterEcuWait(const char* diagReason = nullptr);
     void runPollStep();
 
     bool sendAtAndWait(const char* cmd, uint32_t timeoutMs, std::string& outResp, bool txWithResp);
     bool writeRawTx(const char* cmd, bool txWithResp);
     bool parseHexResponse(const char* reqHex, const std::string& resp, uint8_t* outData, size_t& outLen);
-    int nextEnabledParamIndex(const ObdConfig& cfg);
+    int selectNextPollIndex(const ObdConfig& cfg, bool monitorEnabled, uint32_t nowMs);
 };
