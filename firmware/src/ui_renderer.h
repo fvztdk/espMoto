@@ -83,6 +83,24 @@ private:
     bool _forceIconRefresh = true;
     uint16_t _lastMaxRpm = 0;
 
+    // Cached telemetry state & arc smoothing
+    float _displayedRpm = 0.0f;
+    bool _lastRpmValid = false;
+    int32_t _lastRpmArcVal = -1;
+    uint32_t _lastRpmArcHex = 0xFFFFFFFFU;
+    uint32_t _lastRpmNumHex = 0xFFFFFFFFU;
+    uint32_t _lastRpmUnitHex = 0xFFFFFFFFU;
+    uint32_t _lastHdrHex = 0xFFFFFFFFU;
+    uint32_t _lastCenterTextHex = 0xFFFFFFFFU;
+    uint32_t _lastCenterBorderHex = 0xFFFFFFFFU;
+    uint32_t _lastLeftHex = 0xFFFFFFFFU;
+    uint32_t _lastRightHex = 0xFFFFFFFFU;
+    uint32_t _lastAuxHex = 0xFFFFFFFFU;
+    const lv_font_t* _lastCenterFont = nullptr;
+    bool _lastCenterHidden = false;
+    bool _lastAuxHidden = true;
+    uint32_t _lastTelRenderMs = 0;
+
     void buildNavScreen(lv_obj_t* root);
     void buildTelemetryScreen(lv_obj_t* root);
     void buildSettingsScreen(lv_obj_t* root);

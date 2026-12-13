@@ -227,11 +227,11 @@ void loop() {
     }
 
     uint32_t now = millis();
-    if (now - g_lastRenderMs >= 50) { // ~20 FPS state refresh
+    if (now - g_lastRenderMs >= 33) { // ~30 FPS state refresh
         g_lastRenderMs = now;
         g_ui.render(g_nav, g_bike, g_ble.isPhoneConnected(), &g_ble.getObdConfig());
     }
 
     lv_timer_handler();
-    delay(5);
+    delay(4);
 }

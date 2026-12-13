@@ -1488,6 +1488,19 @@ void formatMetricSlot(MetricId id,
     }
 }
 
+void setLabelTextIfChanged(lv_obj_t* label, const char* text) {
+    if (!label || !text) return;
+    if (std::strcmp(lv_label_get_text(label), text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
+
+void setLabelColorIfChanged(lv_obj_t* label, uint32_t colorHex, uint32_t& cachedHex) {
+    if (!label || colorHex == cachedHex) return;
+    lv_obj_set_style_text_color(label, rgb(colorHex), 0);
+    cachedHex = colorHex;
+}
+
 } // namespace
 
 void UiRenderer::updateTelemetryScreen(const BikeTelemetry& bike, const ObdDisplayConfig& display) {
@@ -1498,10 +1511,37 @@ void UiRenderer::updateTelemetryScreen(const BikeTelemetry& bike, const ObdDispl
     if (maxRpm != _lastMaxRpm) {
         lv_arc_set_range(_telRpmArc, 0, maxRpm);
         _lastMaxRpm = maxRpm;
+        _lastRpmArcVal = -1;
     }
 
     const bool rpmValid = bike.obdConnected && bike.isValid(MetricId::RPM);
     int32_t rpmClamped = rpmValid ? constrain(static_cast<int32_t>(bike.rpm), 0, static_cast<int32_t>(maxRpm)) : 0;
+
+    // Smooth fast glide on RPM arc while showing exact live RPM digits
+    const uint32_t nowMs = millis();
+    const uint32_t dtMs = (_lastTelRenderMs == 0) ? 33U : constrain(nowMs - _lastTelRenderMs, 1U, 200U);
+    _lastTelRenderMs = nowMs;
+
+    int32_t arcVal = 0;
+    if (rpmValid) {
+        if (!_lastRpmValid) {
+            _displayedRpm = static_cast<float>(rpmClamped);
+        } else {
+            const float target = static_cast<float>(rpmClamped);
+            const float diff = target - _displayedRpm;
+            if (std::fabs(diff) < 15.0f) {
+                _displayedRpm = target;
+            } else {
+                const float alpha = static_cast<float>(dtMs) / (65.0f + static_cast<float>(dtMs));
+                _displayedRpm += diff * alpha;
+            }
+        }
+        arcVal = constrain(static_cast<int32_t>(_displayedRpm + 0.5f), 0, static_cast<int32_t>(maxRpm));
+    } else {
+        _displayedRpm = 0.0f;
+    }
+    _lastRpmValid = rpmValid;
+
     uint32_t rpmArcHex = rpmValid ? HEX_ESPMOTO_ORANGE : HEX_TRACK_DARK;
     uint32_t rpmNumHex = rpmValid ? HEX_WHITE : HEX_MUTED;
     uint32_t rpmUnitHex = rpmValid ? HEX_ESPMOTO_ORANGE : HEX_MUTED;
@@ -1515,8 +1555,14 @@ void UiRenderer::updateTelemetryScreen(const BikeTelemetry& bike, const ObdDispl
         rpmUnitHex = HEX_AMBER;
     }
 
-    lv_arc_set_value(_telRpmArc, rpmClamped);
-    lv_obj_set_style_arc_color(_telRpmArc, rgb(rpmArcHex), LV_PART_INDICATOR);
+    if (arcVal != _lastRpmArcVal) {
+        lv_arc_set_value(_telRpmArc, arcVal);
+        _lastRpmArcVal = arcVal;
+    }
+    if (rpmArcHex != _lastRpmArcHex) {
+        lv_obj_set_style_arc_color(_telRpmArc, rgb(rpmArcHex), LV_PART_INDICATOR);
+        _lastRpmArcHex = rpmArcHex;
+    }
 
     // Bike name suppressed: show only OBD connection status
     const char* hdrText = "NO OBD";
@@ -1527,8 +1573,13 @@ void UiRenderer::updateTelemetryScreen(const BikeTelemetry& bike, const ObdDispl
     } else {
         switch (bike.obdLinkState) {
             case ObdLinkState::READY:
-                hdrText = "OBD OK";
-                hdrHex = HEX_GREEN;
+                if (bike.obdEcuAwake) {
+                    hdrText = "OBD OK";
+                    hdrHex = HEX_GREEN;
+                } else {
+                    hdrText = "ECU WAIT";
+                    hdrHex = HEX_AMBER;
+                }
                 break;
             case ObdLinkState::UNPAIRED:
                 hdrText = "PAIR OBD";
@@ -1561,8 +1612,8 @@ void UiRenderer::updateTelemetryScreen(const BikeTelemetry& bike, const ObdDispl
                 break;
         }
     }
-    lv_label_set_text(_telHeaderLabel, hdrText);
-    lv_obj_set_style_text_color(_telHeaderLabel, rgb(hdrHex), 0);
+    setLabelTextIfChanged(_telHeaderLabel, hdrText);
+    setLabelColorIfChanged(_telHeaderLabel, hdrHex, _lastHdrHex);
 
     char rpmBuf[16];
     if (rpmValid) {
@@ -1570,76 +1621,96 @@ void UiRenderer::updateTelemetryScreen(const BikeTelemetry& bike, const ObdDispl
     } else {
         snprintf(rpmBuf, sizeof(rpmBuf), "--");
     }
-    lv_label_set_text(_telRpmLabel, rpmBuf);
-    lv_obj_set_style_text_color(_telRpmLabel, rgb(rpmNumHex), 0);
-    lv_obj_set_style_text_color(_telUnitLabel, rgb(rpmUnitHex), 0);
+    setLabelTextIfChanged(_telRpmLabel, rpmBuf);
+    setLabelColorIfChanged(_telRpmLabel, rpmNumHex, _lastRpmNumHex);
+    setLabelColorIfChanged(_telUnitLabel, rpmUnitHex, _lastRpmUnitHex);
 
     // Center badge (configurable: GEAR, SPEED, THROTTLE, or NONE)
     if (display.centerSlot == MetricId::NONE) {
-        lv_obj_add_flag(_telGearBadge, LV_OBJ_FLAG_HIDDEN);
+        if (!_lastCenterHidden) {
+            lv_obj_add_flag(_telGearBadge, LV_OBJ_FLAG_HIDDEN);
+            _lastCenterHidden = true;
+        }
     } else {
-        lv_obj_remove_flag(_telGearBadge, LV_OBJ_FLAG_HIDDEN);
+        if (_lastCenterHidden) {
+            lv_obj_remove_flag(_telGearBadge, LV_OBJ_FLAG_HIDDEN);
+            _lastCenterHidden = false;
+        }
         char centerBuf[12] = "--";
         uint32_t centerTextHex = HEX_WHITE;
         uint32_t centerBorderHex = HEX_ESPMOTO_ORANGE;
+        const lv_font_t* centerFont = &lv_font_montserrat_32;
         const bool centerValid = bike.obdConnected && bike.isValid(display.centerSlot);
 
         if (!centerValid) {
             std::snprintf(centerBuf, sizeof(centerBuf), "--");
             centerTextHex = HEX_MUTED;
             centerBorderHex = HEX_DIVIDER;
-            lv_obj_set_style_text_font(_telGearLabel, &lv_font_montserrat_32, 0);
+            centerFont = &lv_font_montserrat_32;
         } else if (display.centerSlot == MetricId::GEAR) {
             bool isNeutral = (bike.gear <= 0);
             centerBuf[0] = isNeutral ? 'N' : static_cast<char>('0' + constrain(static_cast<int>(bike.gear), 1, 6));
             centerBuf[1] = '\0';
             centerTextHex = isNeutral ? HEX_GREEN : HEX_WHITE;
             centerBorderHex = isNeutral ? HEX_GREEN : HEX_ESPMOTO_ORANGE;
-            lv_obj_set_style_text_font(_telGearLabel, &lv_font_montserrat_48, 0);
+            centerFont = &lv_font_montserrat_48;
         } else if (display.centerSlot == MetricId::SPEED) {
             std::snprintf(centerBuf, sizeof(centerBuf), "%u", bike.speedKmh);
             centerTextHex = HEX_WHITE;
             centerBorderHex = HEX_ESPMOTO_ORANGE;
-            lv_obj_set_style_text_font(_telGearLabel, bike.speedKmh >= 100 ? &lv_font_montserrat_32 : &lv_font_montserrat_48, 0);
+            centerFont = (bike.speedKmh >= 100) ? &lv_font_montserrat_32 : &lv_font_montserrat_48;
         } else if (display.centerSlot == MetricId::THROTTLE) {
             std::snprintf(centerBuf, sizeof(centerBuf), "%u%%", bike.throttlePct);
             centerTextHex = HEX_WHITE;
             centerBorderHex = HEX_ESPMOTO_ORANGE;
-            lv_obj_set_style_text_font(_telGearLabel, &lv_font_montserrat_24, 0);
+            centerFont = &lv_font_montserrat_24;
         } else {
             formatMetricSlot(display.centerSlot, bike, centerBuf, sizeof(centerBuf), centerTextHex);
-            lv_obj_set_style_text_font(_telGearLabel, &lv_font_montserrat_20, 0);
+            centerFont = &lv_font_montserrat_20;
         }
 
-        lv_label_set_text(_telGearLabel, centerBuf);
-        lv_obj_set_style_text_color(_telGearLabel, rgb(centerTextHex), 0);
-        lv_obj_set_style_border_color(_telGearBadge, rgb(centerBorderHex), 0);
+        if (centerFont != _lastCenterFont) {
+            lv_obj_set_style_text_font(_telGearLabel, centerFont, 0);
+            _lastCenterFont = centerFont;
+        }
+        setLabelTextIfChanged(_telGearLabel, centerBuf);
+        setLabelColorIfChanged(_telGearLabel, centerTextHex, _lastCenterTextHex);
+        if (centerBorderHex != _lastCenterBorderHex) {
+            lv_obj_set_style_border_color(_telGearBadge, rgb(centerBorderHex), 0);
+            _lastCenterBorderHex = centerBorderHex;
+        }
     }
 
     // Bottom Left slot
     char leftBuf[20];
     uint32_t leftHex = HEX_GREEN;
     formatMetricSlot(display.bottomLeftSlot, bike, leftBuf, sizeof(leftBuf), leftHex);
-    lv_label_set_text(_telTempLabel, leftBuf);
-    lv_obj_set_style_text_color(_telTempLabel, rgb(leftHex), 0);
+    setLabelTextIfChanged(_telTempLabel, leftBuf);
+    setLabelColorIfChanged(_telTempLabel, leftHex, _lastLeftHex);
 
     // Bottom Right slot
     char rightBuf[20];
     uint32_t rightHex = HEX_GREEN;
     formatMetricSlot(display.bottomRightSlot, bike, rightBuf, sizeof(rightBuf), rightHex);
-    lv_label_set_text(_telVoltLabel, rightBuf);
-    lv_obj_set_style_text_color(_telVoltLabel, rgb(rightHex), 0);
+    setLabelTextIfChanged(_telVoltLabel, rightBuf);
+    setLabelColorIfChanged(_telVoltLabel, rightHex, _lastRightHex);
 
     // Optional Bottom Center auxiliary slot
     if (display.bottomCenterSlot == MetricId::NONE) {
-        lv_obj_add_flag(_telAuxLabel, LV_OBJ_FLAG_HIDDEN);
+        if (!_lastAuxHidden) {
+            lv_obj_add_flag(_telAuxLabel, LV_OBJ_FLAG_HIDDEN);
+            _lastAuxHidden = true;
+        }
     } else {
         char auxBuf[24];
         uint32_t auxHex = HEX_SILVER;
         formatMetricSlot(display.bottomCenterSlot, bike, auxBuf, sizeof(auxBuf), auxHex);
-        lv_label_set_text(_telAuxLabel, auxBuf);
-        lv_obj_set_style_text_color(_telAuxLabel, rgb(auxHex), 0);
-        lv_obj_remove_flag(_telAuxLabel, LV_OBJ_FLAG_HIDDEN);
+        setLabelTextIfChanged(_telAuxLabel, auxBuf);
+        setLabelColorIfChanged(_telAuxLabel, auxHex, _lastAuxHex);
+        if (_lastAuxHidden) {
+            lv_obj_remove_flag(_telAuxLabel, LV_OBJ_FLAG_HIDDEN);
+            _lastAuxHidden = false;
+        }
     }
 }
 
